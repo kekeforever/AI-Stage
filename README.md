@@ -1,7 +1,5 @@
 # AI Stage
 
-![AI Stage Cover](assets/app-cover.png)
-
 **AI Stage** 是专为 macOS 打造的原生多模型聚合工作台。把安装在这台 Mac 上的 ChatGPT、Codex、Claude、Gemini、DeepSeek、Cursor、Windsurf、Grok、MiniMax、豆包、Kimi、Cherry Studio 等本地 AI 客户端收拢进同一块屏幕舞台：左侧（或顶部）是常驻毛玻璃控制条，支持**单窗口沉浸切换**与**左右双栏并排对比**，后台任务运行、等待审核与完成状态一目了然。
 
 > macOS 不允许跨进程重父化其他应用的窗口。AI Stage 基于辅助功能（`AXUIElement` / `AXObserver`）、`NSWorkspace` 与 `CGWindowListCopyWindowInfo` 实现原生窗口吸附、双栏分屏、自动隐藏与状态感知，**绝不读取任何聊天正文内容**。
@@ -88,7 +86,7 @@ swift test
   - `AppDiscoveryService.swift` / `IconRepository.swift` / `NotificationService.swift`：应用发现、Retina 图标缓存与系统通知服务
   - `Theme.swift` / `Components.swift` / `StripView.swift` / `OverviewView.swift` / `SettingsView.swift` / `Windows.swift`：毛玻璃 UI 组件体系
 - `packaging/`：`Info.plist` 与高清 `AppIcon.icns`
-- `assets/`：应用宣传封面 `app-cover.png` 与高清图标预览 `app-icon.png`
+- `assets/`：高清图标预览 `app-icon.png`
 - `Tests/AIStageCoreTests`：覆盖几何布局、状态流转、角标去重、通知触发、会话解析与配置迁移的单元测试套件
 
 ---
