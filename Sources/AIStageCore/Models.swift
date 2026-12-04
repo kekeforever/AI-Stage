@@ -401,6 +401,9 @@ public struct AppRuntimeSnapshot: Equatable, Identifiable, Sendable {
     public var finishedTaskDuration: TimeInterval?
     public var workState: AgentWorkState
     public var stateReason: String
+    /// False for managed apps that are not AI clients. Presence stays available for
+    /// launching and snapping; task labels and fleet status counts ignore the snapshot.
+    public var tracksWorkStatus: Bool
 
     public init(
         id: UUID,
@@ -423,7 +426,8 @@ public struct AppRuntimeSnapshot: Equatable, Identifiable, Sendable {
         taskStartedAt: Date? = nil,
         finishedTaskDuration: TimeInterval? = nil,
         workState: AgentWorkState = .idle,
-        stateReason: String = ""
+        stateReason: String = "",
+        tracksWorkStatus: Bool = true
     ) {
         self.id = id
         self.bundleIdentifier = bundleIdentifier
@@ -446,6 +450,7 @@ public struct AppRuntimeSnapshot: Equatable, Identifiable, Sendable {
         self.finishedTaskDuration = finishedTaskDuration
         self.workState = workState
         self.stateReason = stateReason
+        self.tracksWorkStatus = tracksWorkStatus
     }
 
     public func taskElapsed(at now: Date) -> TimeInterval? {

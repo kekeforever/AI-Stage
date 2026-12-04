@@ -227,8 +227,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             if !stage.config.apps.isEmpty {
                 for app in stage.config.apps.prefix(9) {
                     let snap = stage.snapshot(for: app)
+                    let title = snap.tracksWorkStatus
+                        ? "\(app.displayName)  —  \(snap.workState.localizedTitle)"
+                        : app.displayName
                     let item = menu.addItem(
-                        withTitle: "\(app.displayName)  —  \(snap.workState.localizedTitle)",
+                        withTitle: title,
                         action: #selector(selectAppFromMenu(_:)),
                         keyEquivalent: "\(app.order + 1)"
                     )

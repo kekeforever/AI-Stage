@@ -523,9 +523,11 @@ private struct AppStripButton: View {
             Button("退出应用") { stage.quitApp(app.id) }
                 .disabled(snapshot.lifecycle == .notRunning)
             Button("在 Finder 中显示") { stage.revealInFinder(app.id) }
-            Divider()
-            Button("标记为等待审核") { stage.markAwaitingReview(app.id) }
-            Button("标记已读（设为空闲）") { stage.markIdle(app.id) }
+            if snapshot.tracksWorkStatus {
+                Divider()
+                Button("标记为等待审核") { stage.markAwaitingReview(app.id) }
+                Button("标记已读（设为空闲）") { stage.markIdle(app.id) }
+            }
             Divider()
             Button("上移") { stage.moveApp(app.id, by: -1) }
                 .disabled(app.order == 0)
@@ -533,7 +535,7 @@ private struct AppStripButton: View {
                 .disabled(app.order == stage.config.apps.count - 1)
             Button("从列表移出") { stage.removeApp(app.id) }
         }
-        .accessibilityLabel("\(app.displayName)，\(StatusPresentation.taskLine(snapshot: snapshot, now: Date()))")
+        .accessibilityLabel(accessibilityText(snapshot: snapshot))
     }
 
     @ViewBuilder
@@ -640,7 +642,14 @@ private struct AppStripButton: View {
 
     @ViewBuilder
     private func liveStatusText(snapshot: AppRuntimeSnapshot, tint: Color) -> some View {
-        if snapshot.workState == .running {
+        if !snapshot.tracksWorkStatus {
+            if let missing = StatusPresentation.availabilityLabel(bundleExists: snapshot.bundleExists, lifecycle: snapshot.lifecycle) {
+                Text(missing)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            }
+        } else if snapshot.workState == .running {
             TimelineView(.periodic(from: .now, by: 1.0)) { context in
                 Text(StatusPresentation.runningTaskCaption(elapsed: snapshot.taskElapsed(at: context.date) ?? 0))
                     .font(.system(size: 10.5, weight: .medium).monospacedDigit())
@@ -684,7 +693,8 @@ private struct AppStripButton: View {
     }
 
     private func iconBadge(snapshot: AppRuntimeSnapshot, tint: Color, side: CGFloat) -> some View {
-        let glow: Color? = (snapshot.workState == .running || snapshot.workState == .awaitingReview) ? tint : nil
+        let showsTask = snapshot.tracksWorkStatus
+        let glow: Color? = showsTask && (snapshot.workState == .running || snapshot.workState == .awaitingReview) ? tint : nil
         return ZStack(alignment: .topTrailing) {
             VStack(spacing: 3) {
                 AppIconView(
@@ -694,14 +704,14 @@ private struct AppStripButton: View {
                     highlightColor: glow
                 )
                 .opacity(snapshot.lifecycle == .notRunning ? 0.62 : 1.0)
-                if !expanded {
+                if !expanded && showsTask {
                     Capsule()
                         .fill(tint)
                         .frame(width: 14, height: 3)
                         .opacity(snapshot.workState == .notRunning ? 0.25 : 0.95)
                 }
             }
-            if snapshot.workState == .awaitingReview || snapshot.unread {
+            if showsTask && (snapshot.workState == .awaitingReview || snapshot.unread) {
                 Circle()
                     .fill(snapshot.workState == .awaitingReview ? StageTint.color(for: .awaitingReview) : StageTint.color(for: .finished))
                     .frame(width: 8, height: 8)
@@ -713,19 +723,29 @@ private struct AppStripButton: View {
     }
 
     private func helpText(snapshot: AppRuntimeSnapshot, shortcut: String?) -> String {
-        var parts = [app.displayName, StatusPresentation.taskLine(snapshot: snapshot, now: Date())]
-        if snapshot.lifecycle != .notRunning {
-            parts.append(StatusPresentation.taskDetail(
-                cpu: snapshot.cpuPercent,
-                childCount: snapshot.childCount,
-                activeWorkers: snapshot.activeWorkerCount,
-                memoryMB: snapshot.memoryMB
-            ))
+        var parts = [app.displayName]
+        if let status = StatusPresentation.taskStatusLabel(snapshot: snapshot, now: Date()) {
+            parts.append(status)
+            if snapshot.lifecycle != .notRunning {
+                parts.append(StatusPresentation.taskDetail(
+                    cpu: snapshot.cpuPercent,
+                    childCount: snapshot.childCount,
+                    activeWorkers: snapshot.activeWorkerCount,
+                    memoryMB: snapshot.memoryMB
+                ))
+            }
+            if let badge = snapshot.dockBadge { parts.append("角标 \(badge)") }
         }
         if let shortcut { parts.append("快捷键 \(shortcut)") }
-        if let badge = snapshot.dockBadge { parts.append("角标 \(badge)") }
         parts.append("右键可开启双栏分屏对比")
         return parts.joined(separator: " · ")
+    }
+
+    private func accessibilityText(snapshot: AppRuntimeSnapshot) -> String {
+        if let status = StatusPresentation.taskStatusLabel(snapshot: snapshot, now: Date()) {
+            return "\(app.displayName)，\(status)"
+        }
+        return app.displayName
     }
 }
 #endif
