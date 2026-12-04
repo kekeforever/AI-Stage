@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 public struct FileFingerprint: Equatable, Sendable {
@@ -18,8 +22,15 @@ public struct FileFingerprint: Equatable, Sendable {
         var info = stat()
         let status = url.path.withCString { lstat($0, &info) }
         guard status == 0 else { return nil }
-        let seconds = TimeInterval(info.st_mtimespec.tv_sec)
-            + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        #if canImport(Darwin)
+        let modified = info.st_mtimespec
+        #elseif canImport(Glibc)
+        let modified = info.st_mtim
+        #else
+        return nil
+        #endif
+        let seconds = TimeInterval(modified.tv_sec)
+            + TimeInterval(modified.tv_nsec) / 1_000_000_000
         return FileFingerprint(modifiedAt: Date(timeIntervalSince1970: seconds), size: Int(info.st_size))
     }
 }
@@ -111,6 +122,7 @@ public enum PublishGate {
     public static func stabilized(_ next: AppRuntimeSnapshot, previous: AppRuntimeSnapshot?) -> AppRuntimeSnapshot {
         guard let previous else { return next }
         guard previous.workState == next.workState,
+              previous.tracksWorkStatus == next.tracksWorkStatus,
               previous.activity == next.activity,
               previous.lifecycle == next.lifecycle,
               previous.unread == next.unread,

@@ -1,7 +1,7 @@
 import Foundation
 
 public enum StatusCopy {
-    public static let heuristicNote = "状态来自本地会话与任务文件（Codex、ChatGPT、Claude、MiniMax、DeepSeek、Gemini、Grok Bot）、可选状态文件、Dock 角标和辅助功能里的审核或停止控件。点击应用造成的 CPU 波动不会当成正在跑任务，也不会读取聊天正文。"
+    public static let heuristicNote = "状态来自本地会话与任务文件（Codex、ChatGPT、Claude、MiniMax、DeepSeek、Gemini、Grok Bot）、可选状态文件、Dock 角标和辅助功能里的审核或停止控件。点击应用造成的 CPU 波动不会当成正在跑任务，也不会读取聊天正文。只有 AI 应用会检测这些状态；手动加入的其他应用仍可切换和吸附，但不展示任务状态，也不计入状态数量。"
 }
 
 public enum StatusPresentation {
@@ -33,6 +33,12 @@ public enum StatusPresentation {
     public static func taskDetail(cpu: Double, childCount: Int, activeWorkers: Int, memoryMB: Double) -> String {
         let cpuText = String(format: "%.1f", cpu.isFinite ? cpu : 0)
         return "进程树 CPU \(cpuText)% · 含子进程 \(childCount) 个（活跃 \(activeWorkers)）· 内存 \(StageFormat.memory(memoryMB))"
+    }
+
+    /// Task-status copy for the strip, overview, and menus. Nil when this app is not an AI client.
+    public static func taskStatusLabel(snapshot: AppRuntimeSnapshot, now: Date) -> String? {
+        guard snapshot.tracksWorkStatus else { return nil }
+        return taskLine(snapshot: snapshot, now: now)
     }
 
     public static func taskLine(snapshot: AppRuntimeSnapshot, now: Date) -> String {
@@ -73,6 +79,7 @@ public enum StatusPresentation {
 
 public enum FleetMetrics {
     public static func summarize(_ snapshots: [AppRuntimeSnapshot]) -> FleetSummary {
+        let snapshots = snapshots.filter(\.tracksWorkStatus)
         let running = snapshots.filter { $0.lifecycle != .notRunning }.count
         let busy = snapshots.filter { $0.activity == .active }.count
         let unread = snapshots.filter(\.unread).count
@@ -254,6 +261,9 @@ public enum StatusEngine {
         isSelected: Bool,
         now: Date
     ) -> (state: ActivityTrackerState, snapshot: AppRuntimeSnapshot) {
+        guard BuiltinCatalog.tracksWorkStatus(app) else {
+            return presenceSnapshot(app: app, observation: observation, state: state, now: now)
+        }
         var reduced = reduce(state: state, observation: observation, isSelected: isSelected, now: now)
         let life = lifecycle(for: observation, launchPendingSince: reduced.launchPendingSince, now: now)
         let presentation = present(
@@ -283,7 +293,64 @@ public enum StatusEngine {
             taskStartedAt: reduced.activity == .active ? reduced.taskStartedAt : nil,
             finishedTaskDuration: reduced.activity == .recentActivity ? reduced.finishedTaskDuration : nil,
             workState: presentation.state,
-            stateReason: presentation.reason
+            stateReason: presentation.reason,
+            tracksWorkStatus: true
+        )
+        return (reduced, snapshot)
+    }
+
+    /// Lifecycle only. Session files, badges, and review hints are not consulted.
+    static func presenceSnapshot(
+        app: ManagedApp,
+        observation: ProcessObservation,
+        state: ActivityTrackerState,
+        now: Date
+    ) -> (state: ActivityTrackerState, snapshot: AppRuntimeSnapshot) {
+        var reduced = state
+        let launchIsFresh = reduced.launchPendingSince.map { now.timeIntervalSince($0) <= launchTimeout } ?? false
+        if observation.isRunning || !launchIsFresh {
+            reduced.launchPendingSince = nil
+        }
+        let life = lifecycle(for: observation, launchPendingSince: state.launchPendingSince, now: now)
+        reduced.activity = .idle
+        reduced.unread = false
+        reduced.manualReview = false
+        reduced.pinnedIdle = false
+        reduced.elevatedPolls = 0
+        reduced.candidateBusySince = nil
+        reduced.taskStartedAt = nil
+        reduced.finishedTaskDuration = nil
+        reduced.burstStartedAt = nil
+        reduced.acknowledgedStatusToken = nil
+        reduced.previousBadge = nil
+        reduced.acknowledgedBadge = nil
+        let workState: AgentWorkState
+        switch life {
+        case .notRunning:
+            workState = .notRunning
+        case .launching:
+            workState = .launching
+        case .ready, .background, .noWindow:
+            workState = .idle
+        }
+        let snapshot = AppRuntimeSnapshot(
+            id: app.id,
+            bundleIdentifier: app.bundleIdentifier,
+            lifecycle: life,
+            activity: .idle,
+            unread: false,
+            windowTitle: nil,
+            cpuPercent: 0,
+            memoryMB: 0,
+            uptimeSeconds: nil,
+            dockBadge: nil,
+            lastFocusedAt: nil,
+            lastSignalAt: nil,
+            pid: observation.isRunning ? observation.pid : nil,
+            bundleExists: observation.bundleExists,
+            workState: workState,
+            stateReason: "",
+            tracksWorkStatus: false
         )
         return (reduced, snapshot)
     }
