@@ -1,5 +1,9 @@
 # AI Stage
 
+**简体中文** | [English](README.en.md)
+
+<!-- demo gif: assets/demo.gif -->
+
 **AI Stage** 是专为 macOS 打造的原生多模型聚合工作台。把安装在这台 Mac 上的 ChatGPT、Codex、Claude、Gemini、DeepSeek、Cursor、Windsurf、Grok、MiniMax、豆包、Kimi、Cherry Studio 等本地 AI 客户端收拢进同一块屏幕舞台：左侧（或顶部）是常驻毛玻璃控制条，支持**单窗口沉浸切换**与**左右双栏并排对比**，后台任务运行、等待审核与完成状态一目了然。
 
 > macOS 不允许跨进程重父化其他应用的窗口。AI Stage 基于辅助功能（`AXUIElement` / `AXObserver`）、`NSWorkspace` 与 `CGWindowListCopyWindowInfo` 实现原生窗口吸附、双栏分屏、自动隐藏与状态感知，**绝不读取任何聊天正文内容**。
@@ -14,6 +18,24 @@
 - **一键扫描本机 AI 应用**：自动识别 `/Applications` 与 `~/Applications` 中 20+ 款主流 AI 客户端与编程助手。
 - **精准本地状态感知与系统通知**：基于进程树聚合（`ps` + `proc_pidinfo`）、只读本地会话/日志适配器（Codex、ChatGPT、Claude MCP、MiniMax、DeepSeek、Gemini、Grok Bot）、Dock 角标与辅助功能审核弹窗检测，后台进入「等待审核」或「任务结束」时支持发送 macOS 原生通知与轻柔提示音。
 - **配置备份与迁移**：支持 JSON 配置导入、导出、损坏自动备份恢复（`config.corrupt.json`）及一键恢复默认列表。
+
+---
+
+## 下载安装
+
+前往 [Releases 页面](https://github.com/kekeforever/AI-Stage/releases/latest) 下载最新的 `AI-Stage-<版本>-macOS-arm64.zip`（Apple 芯片，macOS 14.0 或更高版本），解压后把 `AI Stage.app` 拖进「应用程序」文件夹。
+
+该版本为 ad-hoc 签名，未经过 Apple 公证，首次打开时请：
+
+1. 在访达中右键点击 `AI Stage.app` → 选择「打开」→ 再点「打开」；或在终端执行：
+
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/AI Stage.app"
+   ```
+
+2. 前往「系统设置 → 隐私与安全性 → 辅助功能」，允许 AI Stage。没有这个权限就无法调整其他应用的窗口。
+
+Intel Mac 请按下面的方式从源码构建。
 
 ---
 

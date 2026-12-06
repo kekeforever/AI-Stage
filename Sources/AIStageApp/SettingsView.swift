@@ -235,7 +235,7 @@ struct SettingsView: View {
 
     private var footer: some View {
         HStack {
-            Text("AI Stage 1.1.2 · com.lieast.aistage")
+            Text("AI Stage 1.2.0 · com.lieast.aistage")
             Spacer()
             Text("配置文件：~/Library/Application Support/AIStage/config.json")
         }
