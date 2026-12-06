@@ -64,6 +64,8 @@ swift test
 | **任务结束** | 后台任务从运行态转为空闲后的未读完成提醒，切入查看后自动归为空闲 |
 | **空闲** | 已查阅完毕，等待下一轮指令 |
 
+手动加入列表、但不在内置 AI 目录里的应用（例如 Visual Studio Code、终端）会留在舞台上，切换、吸附和排序保持可用。它们不跑会话、状态文件、Dock 角标或辅助功能任务检测。控制条和总览只显示图标和名称，没有任务状态、状态色条或「未安装」标签；状态数量只统计 AI 应用。设置里仍会在安装包缺失时标注「未安装」。目录按 bundle id、`.app` 文件名或显示名识别，除默认六款外还包括 Cursor、WorkBuddy 等已收录客户端。
+
 外部脚本或 Agent Hook 也可写入 `~/Library/Application Support/AIStage/status/<BundleID>.json`（2 分钟内有效）：
 
 ```json

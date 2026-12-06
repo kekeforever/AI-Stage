@@ -428,7 +428,7 @@ private struct AppCardView: View {
         let isPrimary = stage.selectedAppID == app.id
         let isSecondary = stage.secondaryAppID == app.id
         let hovering = stage.hoveredCardID == app.id
-        let highlightGlow: Color? = (snapshot.workState == .running || snapshot.workState == .awaitingReview) ? tint : nil
+        let highlightGlow: Color? = snapshot.tracksWorkStatus && (snapshot.workState == .running || snapshot.workState == .awaitingReview) ? tint : nil
 
         VStack(alignment: .leading, spacing: 12) {
             // Card Header
@@ -453,7 +453,7 @@ private struct AppCardView: View {
                         } else if isSecondary {
                             roleBadge("副分屏", color: .cyan)
                         }
-                        if let badge = snapshot.dockBadge {
+                        if snapshot.tracksWorkStatus, let badge = snapshot.dockBadge {
                             Text(badge)
                                 .font(.system(size: 10, weight: .bold))
                                 .padding(.horizontal, 5.5)
@@ -463,86 +463,27 @@ private struct AppCardView: View {
                         }
                     }
 
-                    HStack(spacing: 6) {
-                        StatusPill(state: snapshot.workState)
-                        if let extra = StatusPresentation.availabilityLabel(bundleExists: snapshot.bundleExists, lifecycle: snapshot.lifecycle) {
-                            Text(extra)
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.orange)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.12), in: Capsule())
+                    if snapshot.tracksWorkStatus {
+                        HStack(spacing: 6) {
+                            StatusPill(state: snapshot.workState)
+                            if let extra = StatusPresentation.visibleInstallLabel(snapshot: snapshot) {
+                                Text(extra)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.12), in: Capsule())
+                            }
                         }
                     }
                 }
                 Spacer(minLength: 0)
             }
 
-            // Live State Banner
-            VStack(alignment: .leading, spacing: 4) {
-                if snapshot.workState == .running {
-                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        Text(StatusPresentation.taskLine(snapshot: snapshot, now: context.date))
-                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(tint)
-                    }
-                } else {
-                    Text(snapshot.stateReason.isEmpty ? StatusPresentation.taskLine(snapshot: snapshot, now: Date()) : snapshot.stateReason)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(snapshot.workState == .notRunning ? .secondary : tint)
-                }
-
-                if snapshot.lifecycle != .notRunning {
-                    Text("子进程 \(snapshot.childCount) 个 · 活跃工作进程 \(snapshot.activeWorkerCount) 个")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(app.bundleIdentifier)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            // Active Window Title
-            HStack(spacing: 6) {
-                Image(systemName: "macwindow")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Text(snapshot.windowTitle ?? "暂无前台窗口标题")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(snapshot.windowTitle == nil ? .secondary : .primary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-
-            // Resource Gauges
-            HStack(spacing: 14) {
-                gaugeCell(
-                    title: "CPU",
-                    value: StageFormat.cpu(snapshot.cpuPercent),
-                    fraction: min(snapshot.cpuPercent / 100.0, 1.0),
-                    tint: snapshot.cpuPercent > 25 ? .orange : .accentColor
-                )
-                gaugeCell(
-                    title: "内存",
-                    value: StageFormat.memory(snapshot.memoryMB),
-                    fraction: min(snapshot.memoryMB / 2048.0, 1.0),
-                    tint: Color(red: 0.52, green: 0.44, blue: 0.96)
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("运行时长")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                    Text(snapshot.uptimeSeconds.map(StageFormat.uptime) ?? "—")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
+            if snapshot.tracksWorkStatus {
+                taskStatusBanner(snapshot: snapshot, tint: tint)
+                windowTitleRow(snapshot: snapshot)
+                resourceGauges(snapshot: snapshot)
             }
 
             Divider()
@@ -569,30 +510,34 @@ private struct AppCardView: View {
                     stage.toggleSplitApp(app.id)
                 }
 
-                IconButton(
-                    systemImage: "exclamationmark.bubble",
-                    help: "手动标记为等待审核",
-                    active: snapshot.workState == .awaitingReview,
-                    tint: StageTint.color(for: .awaitingReview),
-                    size: 28
-                ) {
-                    stage.markAwaitingReview(app.id)
-                }
+                if snapshot.tracksWorkStatus {
+                    IconButton(
+                        systemImage: "exclamationmark.bubble",
+                        help: "手动标记为等待审核",
+                        active: snapshot.workState == .awaitingReview,
+                        tint: StageTint.color(for: .awaitingReview),
+                        size: 28
+                    ) {
+                        stage.markAwaitingReview(app.id)
+                    }
 
-                IconButton(
-                    systemImage: "checkmark.circle",
-                    help: "标记已读（设为空闲）",
-                    size: 28
-                ) {
-                    stage.markIdle(app.id)
+                    IconButton(
+                        systemImage: "checkmark.circle",
+                        help: "标记已读（设为空闲）",
+                        size: 28
+                    ) {
+                        stage.markIdle(app.id)
+                    }
                 }
 
                 Spacer(minLength: 0)
 
-                Text(lastActiveShort(snapshot))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if snapshot.tracksWorkStatus {
+                    Text(lastActiveShort(snapshot))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
 
                 Menu {
                     Button("启动应用") { stage.launch(app.id) }
@@ -631,6 +576,76 @@ private struct AppCardView: View {
         )
         .shadow(color: .black.opacity(hovering ? 0.10 : 0.04), radius: hovering ? 10 : 4, y: 2)
         .onHover { stage.setCardHover(app.id, hovering: $0) }
+    }
+
+    private func taskStatusBanner(snapshot: AppRuntimeSnapshot, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if snapshot.workState == .running {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    Text(StatusPresentation.taskLine(snapshot: snapshot, now: context.date))
+                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(tint)
+                }
+            } else {
+                Text(snapshot.stateReason.isEmpty ? StatusPresentation.taskLine(snapshot: snapshot, now: Date()) : snapshot.stateReason)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(snapshot.workState == .notRunning ? .secondary : tint)
+            }
+
+            if snapshot.lifecycle != .notRunning {
+                Text("子进程 \(snapshot.childCount) 个 · 活跃工作进程 \(snapshot.activeWorkerCount) 个")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(app.bundleIdentifier)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func windowTitleRow(snapshot: AppRuntimeSnapshot) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "macwindow")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text(snapshot.windowTitle ?? "暂无前台窗口标题")
+                .font(.system(size: 11.5))
+                .foregroundStyle(snapshot.windowTitle == nil ? .secondary : .primary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func resourceGauges(snapshot: AppRuntimeSnapshot) -> some View {
+        HStack(spacing: 14) {
+            gaugeCell(
+                title: "CPU",
+                value: StageFormat.cpu(snapshot.cpuPercent),
+                fraction: min(snapshot.cpuPercent / 100.0, 1.0),
+                tint: snapshot.cpuPercent > 25 ? .orange : .accentColor
+            )
+            gaugeCell(
+                title: "内存",
+                value: StageFormat.memory(snapshot.memoryMB),
+                fraction: min(snapshot.memoryMB / 2048.0, 1.0),
+                tint: Color(red: 0.52, green: 0.44, blue: 0.96)
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text("运行时长")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Text(snapshot.uptimeSeconds.map(StageFormat.uptime) ?? "—")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     private func roleBadge(_ text: String, color: Color) -> some View {

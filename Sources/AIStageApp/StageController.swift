@@ -110,8 +110,10 @@ final class StageController: ObservableObject {
             case .all:
                 return true
             case .attention:
+                guard snap.tracksWorkStatus else { return false }
                 return snap.workState == .awaitingReview || snap.workState == .finished || snap.unread
             case .running:
+                guard snap.tracksWorkStatus else { return false }
                 return snap.workState == .running || snap.workState == .launching
             case .installed:
                 return snap.lifecycle != .notRunning
@@ -203,7 +205,8 @@ final class StageController: ObservableObject {
             lastFocusedAt: nil,
             lastSignalAt: nil,
             pid: nil,
-            bundleExists: FileManager.default.fileExists(atPath: app.path)
+            bundleExists: FileManager.default.fileExists(atPath: app.path),
+            tracksWorkStatus: BuiltinCatalog.tracksWorkStatus(app)
         )
     }
 
@@ -582,7 +585,7 @@ final class StageController: ObservableObject {
 
     func markAllIdle() {
         let now = Date()
-        for app in config.apps {
+        for app in config.apps where BuiltinCatalog.tracksWorkStatus(app) {
             let obs = lastObservations[app.id]
             trackers[app.id] = StatusEngine.markIdle(
                 trackers[app.id] ?? .initial,
@@ -592,7 +595,7 @@ final class StageController: ObservableObject {
             )
         }
         recomputeAll()
-        note("已将所有应用状态标记为已读")
+        note("已将 AI 应用标记为已读")
     }
 
     // MARK: - Workspace & Settings
@@ -737,11 +740,13 @@ final class StageController: ObservableObject {
     }
 
     func markAwaitingReview(_ id: UUID) {
+        guard let app = config.apps.first(where: { $0.id == id }), BuiltinCatalog.tracksWorkStatus(app) else { return }
         trackers[id] = StatusEngine.markAwaitingReview(trackers[id] ?? .initial)
         recompute(id: id)
     }
 
     func markIdle(_ id: UUID) {
+        guard let app = config.apps.first(where: { $0.id == id }), BuiltinCatalog.tracksWorkStatus(app) else { return }
         let obs = lastObservations[id]
         trackers[id] = StatusEngine.markIdle(
             trackers[id] ?? .initial,
@@ -1172,13 +1177,14 @@ final class StageController: ObservableObject {
         pollCount += 1
         windowBridge.refreshRunningApplications()
         syncFromActiveWindow()
-        let states = config.apps.map { snapshots[$0.id]?.workState ?? .notRunning }
+        let states = trackedWorkStates()
         let hot = states.contains(where: PollSchedule.isHot)
         var collected: [UUID: ProcessObservation] = [:]
-        var pids: [UUID: pid_t] = [:]
+        var statusPids: [UUID: pid_t] = [:]
         for app in config.apps {
+            let tracks = BuiltinCatalog.tracksWorkStatus(app)
             var observation = windowBridge.presenceObservation(for: app)
-            if let previous = lastObservations[app.id] {
+            if tracks, let previous = lastObservations[app.id] {
                 observation.cpuPercent = previous.cpuPercent
                 observation.memoryMB = previous.memoryMB
                 observation.uptimeSeconds = previous.uptimeSeconds
@@ -1194,19 +1200,19 @@ final class StageController: ObservableObject {
                 observation.sessionDetail = previous.sessionDetail
             }
             collected[app.id] = observation
-            if observation.isRunning, let pid = observation.pid {
-                pids[app.id] = pid
+            if tracks, observation.isRunning, let pid = observation.pid {
+                statusPids[app.id] = pid
             }
         }
-        let budget = PollSchedule.axBudget(pollIndex: pollCount, anyRunning: !pids.isEmpty, hot: hot)
+        let budget = PollSchedule.axBudget(pollIndex: pollCount, anyRunning: !statusPids.isEmpty, hot: hot)
         if budget.walkDock, windowBridge.isTrusted() {
             let badges = windowBridge.dockBadgesByTitle()
-            for app in config.apps {
+            for app in config.apps where BuiltinCatalog.tracksWorkStatus(app) {
                 collected[app.id]?.dockBadge = badges[app.displayName] ?? badges[bundleFileName(app.path)]
             }
         }
         if budget.inspectWindows, windowBridge.isTrusted() {
-            for app in config.apps {
+            for app in config.apps where BuiltinCatalog.tracksWorkStatus(app) {
                 guard collected[app.id]?.isRunning == true, let pid = collected[app.id]?.pid else { continue }
                 let hint = windowBridge.reviewHint(pid: pid)
                 collected[app.id]?.hasReviewPrompt = hint.prompt
@@ -1217,7 +1223,7 @@ final class StageController: ObservableObject {
                 }
             }
         }
-        for app in config.apps {
+        for app in config.apps where BuiltinCatalog.tracksWorkStatus(app) {
             if var observation = collected[app.id] {
                 observation = windowBridge.decorateFrontmostTitle(observation)
                 collected[app.id] = observation
@@ -1228,9 +1234,10 @@ final class StageController: ObservableObject {
         if !hasCompletedFirstPoll {
             hasCompletedFirstPoll = true
         }
-        let wanted = pids
-        let bundleIDs = config.apps.map(\.bundleIdentifier)
-        let queries = config.apps.map { app in
+        let wanted = statusPids
+        let trackedApps = BuiltinCatalog.appsTrackingWorkStatus(config.apps)
+        let bundleIDs = trackedApps.map(\.bundleIdentifier)
+        let queries = trackedApps.map { app in
             SessionQuery(
                 bundleIdentifier: app.bundleIdentifier,
                 background: lastObservations[app.id]?.isFrontmost != true,
@@ -1258,11 +1265,25 @@ final class StageController: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.pollInFlight = false
-                for app in self.config.apps {
+                for app in self.config.apps where BuiltinCatalog.tracksWorkStatus(app) {
                     self.lastObservations[app.id]?.statusDrop = drops[app.bundleIdentifier]
                     let reading = sessionReadings[app.bundleIdentifier] ?? .quiet
                     self.lastObservations[app.id]?.sessionActivity = reading.activity
                     self.lastObservations[app.id]?.sessionDetail = reading.detail
+                }
+                for app in self.config.apps where !BuiltinCatalog.tracksWorkStatus(app) {
+                    self.lastObservations[app.id]?.statusDrop = nil
+                    self.lastObservations[app.id]?.sessionActivity = .quiet
+                    self.lastObservations[app.id]?.sessionDetail = nil
+                    self.lastObservations[app.id]?.dockBadge = nil
+                    self.lastObservations[app.id]?.hasReviewPrompt = false
+                    self.lastObservations[app.id]?.hasBusyIndicator = false
+                    self.lastObservations[app.id]?.windowTitle = nil
+                    self.lastObservations[app.id]?.cpuPercent = 0
+                    self.lastObservations[app.id]?.memoryMB = 0
+                    self.lastObservations[app.id]?.uptimeSeconds = nil
+                    self.lastObservations[app.id]?.childCount = 0
+                    self.lastObservations[app.id]?.activeWorkerCount = 0
                 }
                 for (id, measure) in measures {
                     guard self.lastObservations[id]?.isRunning == true,
@@ -1328,8 +1349,15 @@ final class StageController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + PollSchedule.eventDebounce, execute: work)
     }
 
+    private func trackedWorkStates() -> [AgentWorkState] {
+        config.apps.compactMap { app in
+            guard BuiltinCatalog.tracksWorkStatus(app) else { return nil }
+            return snapshots[app.id]?.workState ?? .notRunning
+        }
+    }
+
     private func schedulePollTimer() {
-        let states = config.apps.map { snapshots[$0.id]?.workState ?? .notRunning }
+        let states = trackedWorkStates()
         let interval = PollSchedule.interval(states: states, now: Date(), lastActionAt: lastUserActionAt)
         pollTimer?.invalidate()
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
@@ -1367,6 +1395,7 @@ final class StageController: ObservableObject {
             snapshots[id] = stable
         }
         if hasCompletedFirstPoll,
+           stable.tracksWorkStatus,
            let alert = TransitionNotifier.evaluate(previous: previousSnapshot, current: stable, appName: app.displayName) {
             notifier.notify(alert, enabled: config.notificationsEnabled, playSound: config.notificationSound)
         }

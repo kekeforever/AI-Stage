@@ -87,7 +87,11 @@ public enum BuiltinCatalog {
         KnownAIAppCandidate(displayName: "Poe", bundleIdentifier: "com.quora.poe.electron", bundleNames: ["Poe.app"]),
         KnownAIAppCandidate(displayName: "Antigravity", bundleIdentifier: "com.google.antigravity", bundleNames: ["Antigravity.app"]),
         KnownAIAppCandidate(displayName: "Zed", bundleIdentifier: "dev.zed.Zed", bundleNames: ["Zed.app"]),
-        KnownAIAppCandidate(displayName: "Warp", bundleIdentifier: "dev.warp.Warp-Stable", bundleNames: ["Warp.app"])
+        KnownAIAppCandidate(displayName: "Warp", bundleIdentifier: "dev.warp.Warp-Stable", bundleNames: ["Warp.app"]),
+        // WorkBuddy ships two editions with different bundle ids. Both are AI clients.
+        KnownAIAppCandidate(displayName: "WorkBuddy", bundleIdentifier: "com.tencent.workbuddy.mac", bundleNames: ["WorkBuddy.app"]),
+        KnownAIAppCandidate(displayName: "WorkBuddy", bundleIdentifier: "com.workbuddy.workbuddy", bundleNames: ["WorkBuddy.app"]),
+        KnownAIAppCandidate(displayName: "WorkBuddy AI", bundleIdentifier: "com.workbuddy.workbuddy-ai", bundleNames: ["WorkBuddy AI.app", "WorkBuddy.app"])
     ]
 
     public static let knownBundleIdentifiers: Set<String> = Set(knownCandidates.map(\.bundleIdentifier))
@@ -98,5 +102,28 @@ public enum BuiltinCatalog {
         if knownBundleIdentifiers.contains(bundleIdentifier) { return true }
         if knownBundleNames.contains(fileName.lowercased()) { return true }
         return false
+    }
+
+    /// Task-status detection (session files, status drops, Dock badges, accessibility hints)
+    /// applies only to AI clients. A manually added app still qualifies when its bundle id,
+    /// `.app` file name, or display name matches this catalog, so the six defaults are not
+    /// the whole set. Other apps stay in the list for switching, snapping, and ordering.
+    public static func tracksWorkStatus(bundleIdentifier: String, fileName: String) -> Bool {
+        isKnownAIApp(bundleIdentifier: bundleIdentifier, fileName: fileName)
+    }
+
+    public static func tracksWorkStatus(_ app: ManagedApp) -> Bool {
+        let fileName = URL(fileURLWithPath: app.path).lastPathComponent
+        if tracksWorkStatus(bundleIdentifier: app.bundleIdentifier, fileName: fileName) {
+            return true
+        }
+        let trimmed = app.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let displayFile = trimmed.lowercased().hasSuffix(".app") ? trimmed : trimmed + ".app"
+        return knownBundleNames.contains(displayFile.lowercased())
+    }
+
+    public static func appsTrackingWorkStatus(_ apps: [ManagedApp]) -> [ManagedApp] {
+        apps.filter(tracksWorkStatus)
     }
 }
