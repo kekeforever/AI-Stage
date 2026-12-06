@@ -75,6 +75,12 @@ public enum StatusPresentation {
         }
         return nil
     }
+
+    /// Install note on the stage. Non-AI apps show icon and name only, so this stays nil for them.
+    public static func visibleInstallLabel(snapshot: AppRuntimeSnapshot) -> String? {
+        guard snapshot.tracksWorkStatus else { return nil }
+        return availabilityLabel(bundleExists: snapshot.bundleExists, lifecycle: snapshot.lifecycle)
+    }
 }
 
 public enum FleetMetrics {

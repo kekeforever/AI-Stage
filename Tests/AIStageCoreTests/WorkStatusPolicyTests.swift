@@ -144,6 +144,7 @@ struct WorkStatusPolicyTests {
         #expect(second.snapshot.memoryMB == 0)
         #expect(second.snapshot.childCount == 0)
         #expect(StatusPresentation.taskStatusLabel(snapshot: second.snapshot, now: t0) == nil)
+        #expect(StatusPresentation.visibleInstallLabel(snapshot: second.snapshot) == nil)
         #expect(TransitionNotifier.evaluate(previous: first.snapshot, current: second.snapshot, appName: "Code") == nil)
 
         let ai = StatusEngine.makeSnapshot(
@@ -172,6 +173,7 @@ struct WorkStatusPolicyTests {
         #expect(waiting.snapshot.lifecycle == .launching)
         #expect(waiting.state.launchPendingSince != nil)
         #expect(StatusPresentation.taskStatusLabel(snapshot: waiting.snapshot, now: t0) == nil)
+        #expect(StatusPresentation.visibleInstallLabel(snapshot: waiting.snapshot) == nil)
 
         let running = StatusEngine.makeSnapshot(
             app: terminal,
@@ -189,6 +191,30 @@ struct WorkStatusPolicyTests {
         #expect(plan.shouldActivate)
         #expect(plan.shouldSnap)
         #expect(!plan.shouldLaunch)
+    }
+
+    @Test func missingNonAIBundleHasNoInstallOrTaskLabel() {
+        let missing = StatusEngine.makeSnapshot(
+            app: appleTerminal(),
+            observation: makeObservation(running: false, window: false, exists: false),
+            state: .initial,
+            isSelected: false,
+            now: t0
+        ).snapshot
+        #expect(missing.lifecycle == .notRunning)
+        #expect(!missing.bundleExists)
+        #expect(StatusPresentation.taskStatusLabel(snapshot: missing, now: t0) == nil)
+        #expect(StatusPresentation.visibleInstallLabel(snapshot: missing) == nil)
+
+        let missingAI = StatusEngine.makeSnapshot(
+            app: BuiltinCatalog.apps[0],
+            observation: makeObservation(running: false, window: false, exists: false),
+            state: .initial,
+            isSelected: false,
+            now: t0
+        ).snapshot
+        #expect(StatusPresentation.visibleInstallLabel(snapshot: missingAI) == "未安装")
+        #expect(StatusPresentation.taskStatusLabel(snapshot: missingAI, now: t0) == "未启动")
     }
 
     @Test func fleetCountsIgnoreAppsThatDoNotTrackWorkStatus() {

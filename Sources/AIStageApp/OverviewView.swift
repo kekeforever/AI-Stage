@@ -428,7 +428,7 @@ private struct AppCardView: View {
         let isPrimary = stage.selectedAppID == app.id
         let isSecondary = stage.secondaryAppID == app.id
         let hovering = stage.hoveredCardID == app.id
-        let highlightGlow: Color? = (snapshot.workState == .running || snapshot.workState == .awaitingReview) ? tint : nil
+        let highlightGlow: Color? = snapshot.tracksWorkStatus && (snapshot.workState == .running || snapshot.workState == .awaitingReview) ? tint : nil
 
         VStack(alignment: .leading, spacing: 12) {
             // Card Header
@@ -463,12 +463,10 @@ private struct AppCardView: View {
                         }
                     }
 
-                    if snapshot.tracksWorkStatus || StatusPresentation.availabilityLabel(bundleExists: snapshot.bundleExists, lifecycle: snapshot.lifecycle) != nil {
+                    if snapshot.tracksWorkStatus {
                         HStack(spacing: 6) {
-                            if snapshot.tracksWorkStatus {
-                                StatusPill(state: snapshot.workState)
-                            }
-                            if let extra = StatusPresentation.availabilityLabel(bundleExists: snapshot.bundleExists, lifecycle: snapshot.lifecycle) {
+                            StatusPill(state: snapshot.workState)
+                            if let extra = StatusPresentation.visibleInstallLabel(snapshot: snapshot) {
                                 Text(extra)
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(.orange)
@@ -486,23 +484,6 @@ private struct AppCardView: View {
                 taskStatusBanner(snapshot: snapshot, tint: tint)
                 windowTitleRow(snapshot: snapshot)
                 resourceGauges(snapshot: snapshot)
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("不检测任务状态")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Text("仍可切换、吸附和调整顺序")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                    Text(app.bundleIdentifier)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             Divider()

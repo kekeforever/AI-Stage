@@ -594,7 +594,9 @@ private struct AppStripButton: View {
                             splitTag("副")
                         }
                     }
-                    liveStatusText(snapshot: snapshot, tint: tint)
+                    if snapshot.tracksWorkStatus {
+                        liveStatusText(snapshot: snapshot, tint: tint)
+                    }
                 }
             }
         }
@@ -625,7 +627,9 @@ private struct AppStripButton: View {
                             KeyCapView(label: shortcut, compact: true)
                         }
                     }
-                    liveStatusText(snapshot: snapshot, tint: tint)
+                    if snapshot.tracksWorkStatus {
+                        liveStatusText(snapshot: snapshot, tint: tint)
+                    }
                 }
             }
         }
@@ -642,14 +646,7 @@ private struct AppStripButton: View {
 
     @ViewBuilder
     private func liveStatusText(snapshot: AppRuntimeSnapshot, tint: Color) -> some View {
-        if !snapshot.tracksWorkStatus {
-            if let missing = StatusPresentation.availabilityLabel(bundleExists: snapshot.bundleExists, lifecycle: snapshot.lifecycle) {
-                Text(missing)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
-            }
-        } else if snapshot.workState == .running {
+        if snapshot.workState == .running {
             TimelineView(.periodic(from: .now, by: 1.0)) { context in
                 Text(StatusPresentation.runningTaskCaption(elapsed: snapshot.taskElapsed(at: context.date) ?? 0))
                     .font(.system(size: 10.5, weight: .medium).monospacedDigit())
@@ -703,7 +700,7 @@ private struct AppStripButton: View {
                     size: side,
                     highlightColor: glow
                 )
-                .opacity(snapshot.lifecycle == .notRunning ? 0.62 : 1.0)
+                .opacity(snapshot.tracksWorkStatus && snapshot.lifecycle == .notRunning ? 0.62 : 1.0)
                 if !expanded && showsTask {
                     Capsule()
                         .fill(tint)

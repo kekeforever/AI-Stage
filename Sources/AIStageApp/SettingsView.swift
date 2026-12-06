@@ -137,11 +137,6 @@ struct SettingsView: View {
                                                 .font(.system(size: 9.5, weight: .semibold))
                                                 .foregroundStyle(.orange)
                                         }
-                                        if !BuiltinCatalog.tracksWorkStatus(app) {
-                                            Text("不检测状态")
-                                                .font(.system(size: 9.5, weight: .semibold))
-                                                .foregroundStyle(.secondary)
-                                        }
                                     }
                                     Text(app.path)
                                         .font(.system(size: 10.5))
