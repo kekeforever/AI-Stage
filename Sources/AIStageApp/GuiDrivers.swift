@@ -245,10 +245,10 @@ enum AntigravitySummaryReader {
             }
             let select = [
                 "status",
-                column("not_fully_idle", "''"),
-                column("step_count", "0"),
-                column("last_modified_time", "''"),
-                column("workspace_uris", "''"),
+                column("not_fully_idle", fallback: "''"),
+                column("step_count", fallback: "0"),
+                column("last_modified_time", fallback: "''"),
+                column("workspace_uris", fallback: "''"),
             ].joined(separator: ", ")
             let order = columns.contains("last_modified_time") ? " ORDER BY last_modified_time DESC" : ""
             guard let raw = ReadOnlySQLite.query(

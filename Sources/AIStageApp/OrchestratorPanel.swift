@@ -214,7 +214,7 @@ enum OrchClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .offline:
-            return "调度核心没开。在仓库的 orchestrator 目录运行 python3 -m orch serve"
+            return "调度核心没开。在仓库的 orchestrator 目录运行 .venv/bin/orch serve"
         case .message(let text):
             return text
         }
@@ -408,7 +408,7 @@ struct OrchestratorPanel: View {
     }
 
     private var offlineBanner: some View {
-        note("在仓库的 orchestrator 目录运行 python3 -m orch serve，面板会连到 127.0.0.1。", tint: .orange)
+        note("在仓库的 orchestrator 目录运行 .venv/bin/orch serve，面板会连到 127.0.0.1。", tint: .orange)
     }
 
     private var form: some View {
@@ -669,7 +669,8 @@ final class TasksWindowController: NSObject {
     let model: OrchestratorModel
 
     init(stage: StageController, server: GuiJobServer) {
-        model = OrchestratorModel(server: server)
+        // 窗口控制器由 StageController 在主线程上创建；模型是 @MainActor。
+        model = MainActor.assumeIsolated { OrchestratorModel(server: server) }
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 920, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
