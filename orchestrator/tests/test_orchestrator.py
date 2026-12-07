@@ -674,3 +674,243 @@ def test_http_sse_and_adopt(tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_cancel_is_not_reported_as_failure(tmp_path):
+    from orch.models import WorkerOutput
+    from orch.runner import Orchestrator
+
+    class WaitWorker:
+        def __init__(self):
+            self.name = "codex"
+            self.kind = "cli"
+            self.channel = "cli"
+            self.started = threading.Event()
+
+        def health(self, force=False):
+            del force
+            return Health(True, "已登录")
+
+        def run(self, ctx: RunContext):
+            self.started.set()
+            while not ctx.cancel.wait(0.02):
+                pass
+            return WorkerOutput(status="failed", error="killed")
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    worker = WaitWorker()
+    profile = AgentProfile("codex", "Codex", "cli", "cli", 0.2, 0.9, False, {"default": 0.9, "feature": 0.9})
+    config = _config(tmp_path, [profile])
+    orchestrator = Orchestrator(config, Store(config.support_dir / "history.sqlite"), [worker])
+    view = orchestrator.submit(Task(prompt="实现 hello", repo=str(repo), strategy="single"), background=True)
+    assert worker.started.wait(3)
+    orchestrator.cancel(view["id"])
+    deadline = time.time() + 5
+    latest = view
+    while time.time() < deadline:
+        latest = orchestrator.store.task_view(view["id"])
+        if latest["status"] == "cancelled":
+            break
+        time.sleep(0.05)
+    assert latest["status"] == "cancelled"
+    assert latest["error"] == "已取消"
+    assert latest["runs"]
+    assert not Path(latest["runs"][0]["worktree"]).exists()
+
+
+def test_agents_view_hides_cooldown(tmp_path):
+    from orch.runner import Orchestrator
+
+    profile = AgentProfile("codex", "Codex", "cli", "cli", 0.2, 0.9, False, {"default": 0.9})
+    config = _config(tmp_path, [profile])
+    store = Store(config.support_dir / "history.sqlite")
+    until = time.time() + 3600
+    store.set_cooldown("codex", until, "quota")
+    orchestrator = Orchestrator(config, store, [FakeWorker("codex")])
+    row = next(item for item in orchestrator.agents_view() if item["name"] == "codex")
+    assert row["available"] is False
+    assert row["reason"].startswith("额度冷却中，到 ")
+    assert row["cooldown_until"]
+
+
+def test_explanation_shows_mean_and_observation_count(tmp_path):
+    profile = _profile("codex", "Codex", 0.8, 0.4, 0.7)
+    bandit = _bandit(tmp_path)
+    bandit.update("codex", "feature", True)
+    bandit.update("codex", "feature", True)
+    decision = _route(
+        Task(prompt="实现", repo="."),
+        [profile],
+        {"codex": Health(True, "ok")},
+        bandit,
+        TaskTags("feature", "medium"),
+        explore=True,
+    )
+    assert decision.ranked[0].success_mean == pytest.approx(0.75)
+    assert decision.ranked[0].observations == 2
+    assert "后验均值 0.75" in decision.explanation
+    assert "观察 2 次" in decision.explanation
+    assert decision.ranked[0].sampled is True
+
+
+def test_failed_run_is_removed_and_gc_sweeps_leftover_branches(tmp_path):
+    from orch.runner import Orchestrator
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    failing = FakeWorker("codex", status="failed", fail_times=5)
+    profile = AgentProfile("codex", "Codex", "cli", "cli", 0.2, 0.9, False, {"default": 0.9, "feature": 0.9})
+    config = _config(tmp_path, [profile])
+    orchestrator = Orchestrator(config, Store(config.support_dir / "history.sqlite"), [failing])
+    view = orchestrator.submit(Task(prompt="实现 hello", repo=str(repo)), background=False)
+    assert view["status"] == "failed"
+    assert view["runs"]
+    assert not Path(view["runs"][0]["worktree"]).exists()
+    branches = subprocess.check_output(["git", "-C", str(repo), "branch"], text=True)
+    assert "orch/" not in branches
+    subprocess.check_call(["git", "-C", str(repo), "branch", "orch/leftover"])
+    removed = orchestrator.gc(repo)
+    assert "orch/leftover" in removed
+    branches = subprocess.check_output(["git", "-C", str(repo), "branch"], text=True)
+    assert "orch/leftover" not in branches
+
+
+def _script(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_script_agents_race_and_pipeline(tmp_path):
+    from orch.runner import Orchestrator
+    from orch.workers import build_workers
+
+    good = _script(tmp_path / "good.sh", "#!/bin/sh\nprintf 'ok\\n' > ok.txt\nprintf 'good\\n'\n")
+    bad = _script(tmp_path / "bad.sh", "#!/bin/sh\nprintf 'no\\n' > ok.txt\nprintf 'bad\\n'\n")
+    plan = _script(tmp_path / "plan.sh", "#!/bin/sh\nprintf 'PLAN-MARKER\\n'\n")
+    code = _script(
+        tmp_path / "code.sh",
+        "#!/bin/sh\nif printf '%s' \"$ORCH_PROMPT\" | grep -q PLAN-MARKER; then printf 'hello\\n' > hello.txt; fi\nprintf 'coded\\n'\n",
+    )
+    review = _script(tmp_path / "review.sh", "#!/bin/sh\nprintf 'LGTM\\n'\n")
+    repo = tmp_path / "repo"
+    init_repo(repo)
+
+    def profile(name, display, script, **skills):
+        table = {"default": 0.5, "feature": 0.5, "review": 0.5, "test": 0.5}
+        table.update(skills)
+        return AgentProfile(name, display, "cli", "cli", 0.1, 0.9, False, table, script=str(script))
+
+    race_profiles = [
+        profile("good", "好的", good, feature=0.8, review=0.2),
+        profile("bad", "差的", bad, feature=0.79, review=0.2),
+    ]
+    config = _config(tmp_path / "race", race_profiles)
+    race = Orchestrator(
+        config,
+        Store(config.support_dir / "history.sqlite"),
+        build_workers(config),
+    )
+    view = race.submit(
+        Task(prompt="实现", repo=str(repo), test_cmd="grep -qx ok ok.txt", strategy="race"),
+        background=False,
+    )
+    assert view["status"] == "finished"
+    assert view["strategy"] == "race"
+    winner = next(run for run in view["runs"] if run["id"] == view["winner_run_id"])
+    assert winner["agent"] == "good"
+    assert winner["tests"]["passed"] is True
+    loser = next(run for run in view["runs"] if run["agent"] == "bad")
+    assert loser["tests"]["passed"] is False
+
+    pipe_profiles = [
+        profile("planner", "方案", plan, review=0.99, feature=0.2),
+        profile("coder", "实现", code, review=0.3, feature=0.99),
+        profile("reviewer", "审查", review, review=0.9, feature=0.3),
+    ]
+    pipe_config = _config(tmp_path / "pipe", pipe_profiles)
+    pipeline = Orchestrator(
+        pipe_config,
+        Store(pipe_config.support_dir / "history.sqlite"),
+        build_workers(pipe_config),
+    )
+    piped = pipeline.submit(Task(prompt="实现一个文件", repo=str(repo), strategy="pipeline"), background=False)
+    assert piped["status"] == "finished"
+    plan_run = next(run for run in piped["runs"] if run["role"] == "plan")
+    code_run = next(run for run in piped["runs"] if run["role"] == "code")
+    review_run = next(run for run in piped["runs"] if run["role"] == "review")
+    assert "PLAN-MARKER" in plan_run["summary"]
+    assert not Path(plan_run["worktree"]).exists()
+    assert code_run["diff_stats"]["files"] == 1
+    assert Path(code_run["worktree"]).exists()
+    assert "LGTM" in review_run["summary"]
+    assert not Path(review_run["worktree"]).exists()
+
+
+def test_gui_dry_run_does_not_send(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from orch.workers.gui import gui_dry_run
+
+    class Handler(BaseHTTPRequestHandler):
+        posted = {}
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            Handler.posted = json.loads(self.rfile.read(length) or b"{}")
+            self._json({"id": Handler.posted.get("id"), "state": "queued"})
+
+        def do_GET(self):
+            self._json({"state": "finished", "progress": "试运行：已找到 AXComboBox「Message input」", "dry_run": True})
+
+        def _json(self, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        config = _config(tmp_path, [])
+        config.gui_host = "127.0.0.1"
+        config.gui_port = httpd.server_address[1]
+        snap = gui_dry_run(config, "antigravity", timeout=5)
+        assert Handler.posted["dry_run"] is True
+        assert Handler.posted["prompt"] == ""
+        assert Handler.posted["agent"] == "antigravity"
+        assert snap["state"] == "finished"
+        assert "已找到" in snap["progress"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_mock_script_loads_from_config(tmp_path):
+    from orch.workers import build_workers
+
+    script = _script(tmp_path / "mock.sh", "#!/bin/sh\nprintf 'hi\\n'\n")
+    config_file = tmp_path / "agents.yaml"
+    config_file.write_text(
+        "mocks:\n"
+        "  - name: mock-a\n"
+        "    display_name: 演示甲\n"
+        f"    script: {script}\n"
+        "    cost: 0.1\n"
+        "    speed: 0.9\n"
+        "    skills:\n"
+        "      default: 0.8\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_file, support=tmp_path / "support")
+    workers = build_workers(config)
+    mock = next(worker for worker in workers if worker.name == "mock-a")
+    assert mock.health().ok
+    assert mock.profile.display_name == "演示甲"

@@ -4,6 +4,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 from orch.config import AppConfig
@@ -168,3 +169,39 @@ class MiniMaxGuiWorker:
     def run(self, ctx: RunContext) -> WorkerOutput:
         del ctx
         return WorkerOutput(status="unavailable", error="MiniMax 的图形发送还没做")
+
+
+def gui_dry_run(config: AppConfig, agent: str, timeout: float = 45) -> dict:
+    """Ask the running AI Stage app to locate an input. Nothing is pasted or sent."""
+
+    if agent not in {"antigravity", "minimax"}:
+        return {"state": "failed", "error": "试运行只支持 antigravity 或 minimax", "progress": ""}
+    job_id = f"dry_{uuid.uuid4().hex[:12]}"
+    base = f"http://{config.gui_host}:{config.gui_port}"
+    code, body = _request(
+        f"{base}/gui/jobs",
+        {
+            "id": job_id,
+            "agent": agent,
+            "workspace": "",
+            "prompt": "",
+            "dry_run": True,
+            "timeout_s": 30,
+        },
+        timeout=5,
+    )
+    if code == 0:
+        return {"state": "failed", "error": body.get("error") or "AI Stage 的图形界面服务没开", "progress": ""}
+    if code >= 400:
+        return {"state": "failed", "error": str(body.get("error") or "试运行被拒绝"), "progress": ""}
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        status, snap = _request(f"{base}/gui/jobs/{job_id}", None, timeout=3)
+        if status == 0:
+            time.sleep(0.4)
+            continue
+        state = str(snap.get("state") or "")
+        if state in {"finished", "failed", "disabled", "timeout", "cancelled"}:
+            return snap
+        time.sleep(0.4)
+    return {"state": "timeout", "error": "试运行超时", "progress": "试运行超时"}

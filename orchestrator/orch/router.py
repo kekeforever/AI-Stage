@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -25,6 +26,8 @@ class Score:
     queue_penalty: float
     gui_penalty: float
     sampled: bool
+    success_mean: float = 0.0
+    observations: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -33,6 +36,8 @@ class Score:
             "score": round(self.score, 4),
             "skill": round(self.skill, 4),
             "success_rate": round(self.success_rate, 4),
+            "success_mean": round(self.success_mean, 4),
+            "observations": self.observations,
             "cost_penalty": round(self.cost_penalty, 4),
             "latency_penalty": round(self.latency_penalty, 4),
             "queue_penalty": round(self.queue_penalty, 4),
@@ -79,6 +84,8 @@ def score_agent(
     success_rate: float,
     queue_depth: float,
     weights: Weights,
+    success_mean: float | None = None,
+    observations: int = 0,
 ) -> Score:
     skill = profile.skill_for(tags)
     cost_weight = weights.cost * (weights.cost_sensitive_multiplier if tags.cost_sensitive else 1.0)
@@ -98,6 +105,8 @@ def score_agent(
         queue_penalty=queue_penalty,
         gui_penalty=gui_penalty,
         sampled=False,
+        success_mean=success_rate if success_mean is None else success_mean,
+        observations=observations,
     )
 
 
@@ -134,14 +143,24 @@ def route(
             continue
         until = cooldowns(profile.name)
         if until > now:
-            skipped.append(_skip(profile, "额度冷却中"))
+            skipped.append(_skip(profile, f"额度冷却中，到 {format_local(until)}"))
             continue
         available.append(profile)
 
     ranked: list[Score] = []
     for profile in available:
-        success = bandit.sample(profile.name, tags.type) if explore else bandit.mean(profile.name, tags.type)
-        scored = score_agent(profile, tags, success, queue_depth(profile), weights)
+        mean = bandit.mean(profile.name, tags.type)
+        observed = bandit.observations(profile.name, tags.type)
+        success = bandit.sample(profile.name, tags.type) if explore else mean
+        scored = score_agent(
+            profile,
+            tags,
+            success,
+            queue_depth(profile),
+            weights,
+            success_mean=mean,
+            observations=observed,
+        )
         scored.sampled = explore
         ranked.append(scored)
     ranked.sort(key=lambda item: item.score, reverse=True)
@@ -203,15 +222,14 @@ def explain(decision: RouteDecision) -> str:
         top = decision.ranked[0]
         if decision.chosen and decision.chosen[0] != top.name:
             top = next((item for item in decision.ranked if item.name == decision.chosen[0]), top)
-        bits.append(
-            f"首选 {top.display_name}："
-            f"技能 {top.skill:.2f} × 成功率 {top.success_rate:.2f}"
-            f" − 成本 {top.cost_penalty:.2f}"
-            f" − 延迟 {top.latency_penalty:.2f}"
-            f" − 队列 {top.queue_penalty:.2f}"
-            + (f" − 图形通道 {top.gui_penalty:.2f}" if top.gui_penalty else "")
-            + f" = {top.score:.2f}"
-        )
+        bits.append(_score_sentence(top))
+        if len(decision.ranked) > 1:
+            bits.append(
+                "；".join(
+                    f"{item.display_name} 后验均值 {item.success_mean:.2f}（观察 {item.observations} 次）"
+                    for item in decision.ranked
+                )
+            )
     if decision.strategy == "single" and decision.fallback:
         names = "、".join(_display(decision, name) for name in decision.fallback)
         bits.append(f"失败、超时或额度不足时依次改派 {names}")
@@ -281,6 +299,27 @@ def _assign_pipeline(names: list[str], profiles: list[AgentProfile], tags: TaskT
 def _reorder(ranked: list[Score], names: list[str]) -> list[Score]:
     by_name = {item.name: item for item in ranked}
     return [by_name[name] for name in names if name in by_name]
+
+
+def format_local(epoch: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch))
+
+
+def _score_sentence(top: Score) -> str:
+    mean = f"后验均值 {top.success_mean:.2f}（观察 {top.observations} 次）"
+    draw = ""
+    if top.sampled and abs(top.success_rate - top.success_mean) >= 0.005:
+        draw = f"，这次抽样 {top.success_rate:.2f} 只用于排序"
+    used = top.success_rate
+    return (
+        f"首选 {top.display_name}：{mean}{draw}。"
+        f"技能 {top.skill:.2f} × {used:.2f}"
+        f" − 成本 {top.cost_penalty:.2f}"
+        f" − 延迟 {top.latency_penalty:.2f}"
+        f" − 队列 {top.queue_penalty:.2f}"
+        + (f" − 图形通道 {top.gui_penalty:.2f}" if top.gui_penalty else "")
+        + f" = {top.score:.2f}"
+    )
 
 
 def _skip(profile: AgentProfile, reason: str) -> dict:

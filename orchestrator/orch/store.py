@@ -356,6 +356,11 @@ class Store:
             )
             self._conn.commit()
 
+    def all_runs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM runs").fetchall()
+        return [self._run_view(row) for row in rows]
+
     def cooldown_until(self, agent: str) -> float:
         with self._lock:
             row = self._conn.execute(

@@ -156,18 +156,102 @@ class WorktreeManager:
     def remove(self, repo: Path, worktree: Worktree) -> None:
         repo = repo.expanduser().resolve()
         with self._repo_lock(repo):
+            self._remove_unlocked(repo, worktree.path, worktree.branch)
+
+    def sweep(self, repo: Path, keep_paths: set[str], keep_branches: set[str]) -> list[str]:
+        """Delete orchestrator worktrees and orch/* branches that are not waiting to be adopted."""
+
+        repo = repo.expanduser().resolve()
+        if not self._is_work_tree(repo):
+            return []
+        removed: list[str] = []
+        with self._repo_lock(repo):
+            root = (repo / ".orchestrator" / "wt").resolve()
+            for path, branch in self._orchestrator_worktrees(repo, root):
+                if str(path) in keep_paths:
+                    continue
+                self._remove_unlocked(repo, path, branch if branch not in keep_branches else "")
+                removed.append(str(path))
+                if branch and branch not in keep_branches:
+                    removed.append(branch)
+            for branch in self._orch_branches(repo):
+                if branch in keep_branches:
+                    continue
+                subprocess.run(
+                    ["git", "-C", str(repo), "branch", "-D", branch],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                removed.append(branch)
+        return removed
+
+    def _remove_unlocked(self, repo: Path, path: Path, branch: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "remove", "--force", str(path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "prune"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if branch:
             subprocess.run(
-                ["git", "-C", str(repo), "worktree", "remove", "--force", str(worktree.path)],
+                ["git", "-C", str(repo), "branch", "-D", branch],
                 check=False,
                 capture_output=True,
                 text=True,
             )
-            subprocess.run(
-                ["git", "-C", str(repo), "branch", "-D", worktree.branch],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+
+    def _is_work_tree(self, repo: Path) -> bool:
+        probe = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+        )
+        return probe.returncode == 0 and probe.stdout.strip() == "true"
+
+    def _orchestrator_worktrees(self, repo: Path, root: Path) -> list[tuple[Path, str]]:
+        listing = subprocess.run(
+            ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+        )
+        found: list[tuple[Path, str]] = []
+        current: Path | None = None
+        branch = ""
+
+        def remember() -> None:
+            if current is None:
+                return
+            resolved = current.resolve() if current.exists() else current
+            try:
+                resolved.relative_to(root)
+            except ValueError:
+                return
+            found.append((resolved, branch))
+
+        for line in listing.stdout.splitlines():
+            if line.startswith("worktree "):
+                remember()
+                current = Path(line.split(" ", 1)[1])
+                branch = ""
+            elif line.startswith("branch "):
+                branch = line.split(" ", 1)[1].removeprefix("refs/heads/")
+        remember()
+        return found
+
+    def _orch_branches(self, repo: Path) -> list[str]:
+        listing = subprocess.run(
+            ["git", "-C", str(repo), "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            capture_output=True,
+            text=True,
+        )
+        return [line.strip() for line in listing.stdout.splitlines() if line.strip().startswith("orch/")]
 
     def _tracked_changes(self, repo: Path) -> bool:
         unstaged = subprocess.run(["git", "-C", str(repo), "diff", "--quiet"], check=False)

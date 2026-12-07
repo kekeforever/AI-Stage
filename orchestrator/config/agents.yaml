@@ -156,3 +156,17 @@ agents:
       vision: 0.88
       other: 0.74
       default: 0.74
+
+# 演示用假智能体。只有写了可执行的 script 才会注册。
+# 标准输入和 ORCH_PROMPT 是任务，退出码 0 算成功。用来在只有 Codex 时试赛马和流水线。
+# mocks:
+#   - name: mock-a
+#     display_name: 演示甲
+#     script: /path/to/mock-a.sh
+#     cost: 0.05
+#     speed: 0.9
+#     skills:
+#       default: 0.8
+#       feature: 0.85
+#       review: 0.4
+#       test: 0.7

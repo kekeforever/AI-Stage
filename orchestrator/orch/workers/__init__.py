@@ -7,6 +7,7 @@ from orch.workers.claude import ClaudeWorker
 from orch.workers.codex import CodexWorker
 from orch.workers.deepseek import DeepSeekWorker
 from orch.workers.gui import AntigravityGuiWorker, MiniMaxGuiWorker
+from orch.workers.script import ScriptWorker
 
 _FACTORIES = {
     "codex": CodexWorker,
@@ -21,6 +22,9 @@ _FACTORIES = {
 def build_workers(config: AppConfig) -> list:
     workers = []
     for profile in config.profiles:
+        if profile.script:
+            workers.append(ScriptWorker(config, profile))
+            continue
         factory = _FACTORIES.get(profile.name)
         if factory is None:
             continue

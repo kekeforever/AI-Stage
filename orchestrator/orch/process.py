@@ -109,6 +109,9 @@ def run_logged(
             _kill(proc)
             break
         time.sleep(0.05)
+    if cancel is not None and cancel.is_set():
+        cancelled = True
+        timed_out = False
     out_thread.join(timeout=2)
     err_thread.join(timeout=2)
     code = proc.poll()

@@ -90,18 +90,41 @@ extension OrchTests {
     }
 }
 
+struct OrchScore: Decodable, Identifiable {
+    var name: String
+    var displayName: String
+    var successMean: Double
+    var observations: Int
+    var id: String { name }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        displayName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? name
+        successMean = try container.decodeIfPresent(Double.self, forKey: .successMean) ?? 0
+        observations = try container.decodeIfPresent(Int.self, forKey: .observations) ?? 0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, observations
+        case displayName = "display_name"
+        case successMean = "success_mean"
+    }
+}
+
 struct OrchTask: Decodable, Identifiable {
     var id: String
     var status: String
     var error: String?
     var strategy: String?
     var explanation: String
+    var ranked: [OrchScore]?
     var winnerRunID: String?
     var adoptedRunID: String?
     var runs: [OrchRun]
 
     private enum CodingKeys: String, CodingKey {
-        case id, status, error, strategy, explanation, runs
+        case id, status, error, strategy, explanation, ranked, runs
         case winnerRunID = "winner_run_id"
         case adoptedRunID = "adopted_run_id"
     }
@@ -345,7 +368,7 @@ final class OrchestratorModel: ObservableObject {
                 if Task.isCancelled { return }
                 guard let latest = try? await OrchestratorClient.load().task(id) else { continue }
                 task = latest
-                if ["finished", "failed", "adopted", "decided"].contains(latest.status) { return }
+                if ["finished", "failed", "adopted", "decided", "cancelled"].contains(latest.status) { return }
             }
         }
     }
@@ -511,13 +534,25 @@ struct OrchestratorPanel: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("路由").font(.system(size: 13, weight: .semibold))
+                Text(taskStatusTitle(task.status))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(task.status == "cancelled" ? .orange : .secondary)
                 Spacer()
                 Text(strategyTitle(task.strategy)).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
             }
             Text(task.explanation.isEmpty ? "正在决定派给谁…" : task.explanation)
                 .font(.system(size: 12.5))
                 .fixedSize(horizontal: false, vertical: true)
-            if let error = task.error, !error.isEmpty, task.status == "failed" {
+            if let ranked = task.ranked, !ranked.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(ranked) { item in
+                        Text("\(item.displayName) 后验均值 \(String(format: "%.2f", item.successMean))（观察 \(item.observations) 次）")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let error = task.error, !error.isEmpty, task.status == "failed" || task.status == "cancelled" {
                 Text(error).font(.system(size: 12)).foregroundStyle(.orange)
             }
         }
@@ -608,6 +643,18 @@ struct OrchestratorPanel: View {
             Task { @MainActor in
                 assign(path)
             }
+        }
+    }
+
+    private func taskStatusTitle(_ status: String) -> String {
+        switch status {
+        case "cancelled": return "已取消"
+        case "failed": return "失败"
+        case "finished": return "完成"
+        case "running": return "进行中"
+        case "adopted": return "已采纳"
+        case "queued": return "排队"
+        default: return status
         }
     }
 

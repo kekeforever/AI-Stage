@@ -87,6 +87,7 @@ def _profile(name: str, raw: dict[str, Any]) -> AgentProfile:
         permission_mode=(str(raw["permission_mode"]) if raw.get("permission_mode") else None),
         mode=(str(raw["mode"]) if raw.get("mode") else None),
         cli_profile=(str(raw["profile"]) if raw.get("profile") else None),
+        script=(str(raw["script"]).strip() if raw.get("script") else None) or None,
     )
 
 
@@ -104,6 +105,17 @@ def config_from_mapping(data: dict[str, Any], source: Path | None = None, home: 
         _profile(str(name), raw if isinstance(raw, dict) else {})
         for name, raw in (data.get("agents") or {}).items()
     ]
+    for raw in data.get("mocks") or []:
+        if not isinstance(raw, dict) or not str(raw.get("name") or "").strip():
+            continue
+        script = str(raw.get("script") or "").strip()
+        if not script:
+            continue
+        profile = _profile(str(raw["name"]).strip(), raw)
+        profile.script = script
+        profile.kind = "cli"
+        profile.channel = "cli"
+        profiles.append(profile)
     weights = Weights(
         cost=_float(scoring.get("cost_weight"), 0.15),
         latency=_float(scoring.get("latency_weight"), 0.15),

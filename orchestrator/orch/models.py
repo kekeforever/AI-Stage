@@ -106,6 +106,7 @@ class AgentProfile:
     permission_mode: str | None = None
     mode: str | None = None
     cli_profile: str | None = None
+    script: str | None = None
 
     def skill_for(self, tags: TaskTags) -> float:
         base = float(self.skills.get(tags.type, self.skills.get("default", 0.5)))

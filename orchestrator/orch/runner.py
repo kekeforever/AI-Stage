@@ -13,7 +13,7 @@ from orch.judge import judge
 from orch.models import Health, RunContext, Task, TaskTags, new_id
 from orch.process import ProcessTracker, run_logged
 from orch.redact import redact
-from orch.router import RouteDecision, route
+from orch.router import RouteDecision, format_local, route
 from orch.store import Store, now_iso
 from orch.workers import build_workers
 from orch.worktree import Worktree, WorktreeError, WorktreeManager
@@ -42,6 +42,7 @@ class Orchestrator:
         self._active: dict[str, int] = {}
         self._events: dict[str, list[threading.Event]] = {}
         self._trackers: dict[str, list[ProcessTracker]] = {}
+        self._cancel_requested: set[str] = set()
 
     @classmethod
     def from_config(cls, config: AppConfig) -> Orchestrator:
@@ -74,6 +75,7 @@ class Orchestrator:
         if self.store.task_row(task_id) is None:
             raise OrchestratorError("找不到这个任务", 404)
         with self._lock:
+            self._cancel_requested.add(task_id)
             events = list(self._events.get(task_id, []))
             trackers = list(self._trackers.get(task_id, []))
         for event in events:
@@ -102,10 +104,12 @@ class Orchestrator:
         tags = TaskTags.from_dict(view.get("tags"))
         self.bandit.update(run["agent"], tags.type, True)
         self.store.mark_adopted(task_id, run_id)
+        self._discard_task_worktrees(Path(view["repo"]), task_id)
         self.emit(task_id, "adopted", f"已采纳 {run.get('display_name') or run['agent']}")
         return self.store.task_view(task_id)
 
     def agents_view(self) -> list[dict]:
+        now = time.time()
         rows = []
         for profile in self.config.profiles:
             worker = self.workers.get(profile.name)
@@ -113,17 +117,60 @@ class Orchestrator:
                 state = Health(False, "没有适配器")
             else:
                 state = worker.health(force=False)
+            until = self.store.cooldown_until(profile.name)
+            cooling = until > now
+            reason = state.reason
+            if cooling:
+                when = f"额度冷却中，到 {format_local(until)}"
+                reason = when if state.ok else f"{state.reason}；{when}"
             rows.append(
                 {
                     "name": profile.name,
                     "display_name": profile.display_name,
                     "kind": profile.kind,
                     "channel": profile.channel,
-                    "available": bool(state.ok and profile.implemented),
-                    "reason": state.reason,
+                    "available": bool(state.ok and profile.implemented and not cooling),
+                    "reason": reason,
+                    "cooldown_until": format_local(until) if cooling else None,
                 }
             )
         return rows
+
+    def gc(self, repo: Path | None = None) -> list[str]:
+        """Remove worktrees and orch branches that are not waiting to be adopted."""
+
+        keep_paths: set[str] = set()
+        keep_branches: set[str] = set()
+        repos: set[Path] = set()
+        removed: list[str] = []
+        if repo is not None:
+            repos.add(repo.expanduser().resolve())
+        for run in self.store.all_runs():
+            task = self.store.task_row(run["task_id"])
+            run_repo = Path(task["repo"]).resolve() if task and task.get("repo") else None
+            if run_repo is not None:
+                repos.add(run_repo)
+            path = run.get("worktree")
+            branch = run.get("branch")
+            if _keep_for_adoption(task, run):
+                if path:
+                    keep_paths.add(str(Path(path).resolve()))
+                if branch:
+                    keep_branches.add(branch)
+                continue
+            if run_repo is not None and path and branch:
+                self.worktrees.remove(
+                    run_repo,
+                    Worktree(Path(path), branch, run.get("base_sha") or "", run.get("agent") or ""),
+                )
+                removed.append(str(path))
+        for item in repos:
+            removed.extend(self.worktrees.sweep(item, keep_paths, keep_branches))
+        unique: list[str] = []
+        for item in removed:
+            if item not in unique:
+                unique.append(item)
+        return unique
 
     def emit(self, task_id: str, kind: str, message: str, run_id: str | None = None) -> None:
         event = self.store.add_event(task_id, kind, message, run_id=run_id)
@@ -189,6 +236,9 @@ class Orchestrator:
             thread.start()
         for thread in threads:
             thread.join()
+        if self._cancelled(task.id):
+            self._close(task, cancelled=True)
+            return
         if any(status == "ok" for status in statuses.values()):
             self._close(task)
             return
@@ -214,10 +264,16 @@ class Orchestrator:
                 prompt="只写实现方案，不要修改文件。\n\n" + task.prompt,
                 retry=False,
             )
+            if self._cancelled(task.id):
+                self._close(task, cancelled=True)
+                return
             if status == "ok":
                 plan_summary = self._latest_summary(task.id, "plan")
             else:
                 self.emit(task.id, "progress", "方案阶段没有完成，实现阶段改用原始任务")
+        if self._cancelled(task.id):
+            self._close(task, cancelled=True)
+            return
         code_prompt = task.prompt
         if plan_summary:
             code_prompt += "\n\n实现方案：\n" + plan_summary[:8000]
@@ -231,7 +287,7 @@ class Orchestrator:
                 code_status = self._attempt(task, decision, agent, role="code", prompt=code_prompt, retry=True)
                 if code_status == "ok":
                     break
-        if code_status == "ok" and reviewer:
+        if code_status == "ok" and reviewer and not self._cancelled(task.id):
             diff = self._latest_diff(task.id, "code")
             self._attempt(
                 task,
@@ -297,6 +353,9 @@ class Orchestrator:
                 output = worker.run(ctx)
             if output.status == "quota":
                 self.store.set_cooldown(agent, time.time() + self.config.quota_cooldown_s, "quota")
+            if (ctx.cancel.is_set() or self._cancelled(task.id)) and output.status != "ok":
+                output.status = "cancelled"
+                output.error = output.error or "已取消"
             collected = self.worktrees.collect(worktree)
             tests = (
                 self._run_tests(task, worktree.path)
@@ -306,6 +365,7 @@ class Orchestrator:
             if tests.get("ran"):
                 self.bandit.update(agent, decision.tags.type, bool(tests.get("passed")))
             log_path = self._write_log(ctx, output.log)
+            adoptable = _run_is_adoptable(role, output.status, collected.files)
             self.store.update_run(
                 run_id,
                 status=output.status,
@@ -318,8 +378,10 @@ class Orchestrator:
                 usage=output.usage,
                 log_path=str(log_path),
                 finished_at=now_iso(),
-                adoptable=role in _ADOPTABLE_ROLES and (output.status == "ok" or collected.files > 0),
+                adoptable=adoptable,
             )
+            if not adoptable:
+                self._discard_worktree(task.repo_path(), worktree, run_id)
             self.emit(task.id, "run_finished", f"{display}：{_progress_label(output.status)}", run_id=run_id)
             return output.status
         except Exception as exc:
@@ -329,20 +391,23 @@ class Orchestrator:
                 progress="失败",
                 error=str(exc),
                 finished_at=now_iso(),
+                adoptable=False,
             )
+            self._discard_worktree(task.repo_path(), worktree, run_id)
             self.emit(task.id, "run_finished", f"{display} 出错：{exc}", run_id=run_id)
             return "failed"
         finally:
             self._dec(agent)
 
     def _close(self, task: Task, cancelled: bool = False) -> None:
-        runs = self.store.runs_for(task.id)
-        winner = judge(runs)
-        ok = any(run["status"] == "ok" for run in runs)
-        if cancelled:
-            self.store.set_task_status(task.id, "failed", error="已取消", winner=winner)
+        if cancelled or self._cancelled(task.id):
+            self._discard_task_worktrees(task.repo_path(), task.id)
+            self.store.set_task_status(task.id, "cancelled", error="已取消")
             self.emit(task.id, "task_finished", "已取消")
             return
+        runs = self.store.runs_for(task.id)
+        winner = judge([run for run in runs if run.get("adoptable")]) or judge(runs)
+        ok = any(run["status"] == "ok" for run in runs)
         self.store.set_task_status(
             task.id,
             "finished" if ok else "failed",
@@ -350,6 +415,25 @@ class Orchestrator:
             winner=winner,
         )
         self.emit(task.id, "task_finished", "完成" if ok else "没有智能体成功完成")
+
+    def _discard_worktree(self, repo: Path, worktree: Worktree, run_id: str) -> None:
+        try:
+            self.worktrees.remove(repo, worktree)
+        except Exception:
+            return
+        self.store.update_run(run_id, adoptable=False)
+
+    def _discard_task_worktrees(self, repo: Path, task_id: str) -> None:
+        for run in self.store.runs_for(task_id):
+            path = run.get("worktree")
+            branch = run.get("branch")
+            if not path or not branch:
+                continue
+            self._discard_worktree(
+                repo,
+                Worktree(Path(path), branch, run.get("base_sha") or "", run.get("agent") or ""),
+                run["id"],
+            )
 
     def _run_tests(self, task: Task, workdir: Path) -> dict:
         if not task.test_cmd:
@@ -405,6 +489,8 @@ class Orchestrator:
 
     def _cancelled(self, task_id: str) -> bool:
         with self._lock:
+            if task_id in self._cancel_requested:
+                return True
             events = self._events.get(task_id, [])
         return any(event.is_set() for event in events)
 
@@ -441,6 +527,26 @@ class Orchestrator:
         path = ctx.log_dir / "agent.log"
         path.write_text(text or "", encoding="utf-8")
         return path
+
+
+def _run_is_adoptable(role: str, status: str, files: int) -> bool:
+    """Keep a worktree only when the user might still adopt that diff."""
+
+    if role not in _ADOPTABLE_ROLES or status == "cancelled":
+        return False
+    if status == "ok":
+        return True
+    return status in {"failed", "timeout"} and files > 0
+
+
+def _keep_for_adoption(task: dict | None, run: dict) -> bool:
+    if task is None:
+        return False
+    if task["status"] in {"queued", "running"}:
+        return True
+    if task.get("adopted_run_id") or task["status"] == "cancelled":
+        return False
+    return bool(run.get("adoptable"))
 
 
 def _progress_label(status: str) -> str:

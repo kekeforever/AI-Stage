@@ -10,6 +10,7 @@ from orch.config import load_config
 from orch.models import Task
 from orch.runner import Orchestrator, OrchestratorError
 from orch.server import serve
+from orch.workers.gui import gui_dry_run
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -44,6 +45,14 @@ def main(argv: list[str] | None = None) -> int:
     adopt.add_argument("task_id")
     adopt.add_argument("run_id")
 
+    gc = sub.add_parser("gc", help="清掉不再等待采纳的隔离目录和 orch 分支")
+    _add_common(gc)
+    gc.add_argument("--repo", default=None, help="只清理这个仓库；默认清理历史里出现过的仓库")
+
+    dry = sub.add_parser("gui-dryrun", help="让正在运行的 AI Stage 定位输入框，不发送")
+    _add_common(dry)
+    dry.add_argument("agent", choices=["antigravity", "minimax"])
+
     args = parser.parse_args(argv)
     try:
         config = load_config(
@@ -52,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.cmd == "serve":
             return _serve(config, args.host, args.port)
+        if args.cmd == "gui-dryrun":
+            return _gui_dry_run(config, args.agent)
         orchestrator = Orchestrator.from_config(config)
         if args.cmd == "agents":
             return _print_agents(orchestrator, args.json)
@@ -59,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
             view = orchestrator.adopt(args.task_id, args.run_id)
             print(f"已采纳：任务 {args.task_id}，运行 {args.run_id}，状态 {view['status']}")
             return 0
+        if args.cmd == "gc":
+            return _gc(orchestrator, Path(args.repo).expanduser() if args.repo else None)
         return _run(orchestrator, args)
     except OrchestratorError as exc:
         print(exc.message, file=sys.stderr)
@@ -105,6 +118,24 @@ def _serve(config, host, port) -> int:
     finally:
         httpd.server_close()
     return 0
+
+
+def _gc(orchestrator: Orchestrator, repo: Path | None) -> int:
+    removed = orchestrator.gc(repo)
+    if not removed:
+        print("没有需要清理的隔离目录")
+        return 0
+    print(f"已清理 {len(removed)} 项")
+    for item in removed:
+        print(f"- {item}")
+    return 0
+
+
+def _gui_dry_run(config, agent: str) -> int:
+    snap = gui_dry_run(config, agent)
+    message = snap.get("progress") or snap.get("summary") or snap.get("error") or snap.get("state")
+    print(message)
+    return 0 if snap.get("state") == "finished" else 1
 
 
 def _print_agents(orchestrator: Orchestrator, as_json: bool) -> int:

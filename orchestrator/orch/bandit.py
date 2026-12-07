@@ -20,6 +20,12 @@ class Bandit:
         alpha, beta = self.store.arm(agent, task_type)
         return alpha / (alpha + beta)
 
+    def observations(self, agent: str, task_type: str) -> int:
+        """How many test or adopt results have moved this arm. The Beta(1, 1) prior does not count."""
+
+        alpha, beta = self.store.arm(agent, task_type)
+        return max(0, int(round(alpha + beta - 2)))
+
     def sample(self, agent: str, task_type: str) -> float:
         alpha, beta = self.store.arm(agent, task_type)
         return self.rng.betavariate(alpha, beta)
