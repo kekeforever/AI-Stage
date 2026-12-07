@@ -62,6 +62,8 @@ final class StageController: ObservableObject {
     private var stripWindow: StripWindowController?
     private var overviewWindow: OverviewWindowController?
     private var settingsWindow: SettingsWindowController?
+    private var tasksWindow: TasksWindowController?
+    private let guiJobs = GuiJobServer()
     private var statusItem: StatusItemController?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var pollTimer: Timer?
@@ -82,6 +84,7 @@ final class StageController: ObservableObject {
     private var trackers: [UUID: ActivityTrackerState] = [:]
     private var hiddenBundleIDs: Set<String> = []
     private var parkedIDs: Set<UUID> = []
+    private var guiPinnedBundles: Set<String> = []
     private var dragOrigin: Rect?
     private var suppressFollowUntil = Date.distantPast
     private var awaitingInitialSnapAppID: UUID?
@@ -151,8 +154,11 @@ final class StageController: ObservableObject {
         }
 
         buildInterface()
+        guiJobs.stage = self
+        guiJobs.start()
         stripWindow?.setFloating(config.stripAlwaysOnTop)
         overviewWindow?.setFloating(config.stripAlwaysOnTop)
+        tasksWindow?.setFloating(config.stripAlwaysOnTop)
 
         HotkeyCenter.handler = { [weak self] number in
             self?.handleShortcut(number)
@@ -171,6 +177,7 @@ final class StageController: ObservableObject {
     }
 
     func shutdown() {
+        guiJobs.stop()
         pollTimer?.invalidate()
         trustTimer?.invalidate()
         refreshWork?.cancel()
@@ -551,6 +558,7 @@ final class StageController: ObservableObject {
         clampWorkspace(moveWindow: true)
         stripWindow?.setFloating(config.stripAlwaysOnTop)
         overviewWindow?.setFloating(config.stripAlwaysOnTop)
+        tasksWindow?.setFloating(config.stripAlwaysOnTop)
         reloadIcons()
         publishPresence()
         pollSoon()
@@ -616,6 +624,7 @@ final class StageController: ObservableObject {
         config.stripAlwaysOnTop = enabled
         stripWindow?.setFloating(enabled)
         overviewWindow?.setFloating(enabled)
+        tasksWindow?.setFloating(enabled)
         saveSoon()
         note(enabled ? "控制条和总览已固定在最前" : "控制条和总览已恢复普通层级")
     }
@@ -722,6 +731,51 @@ final class StageController: ObservableObject {
         noteTrustProbe()
         NSApp.activate()
         settingsWindow?.show()
+    }
+
+    func openTasks() {
+        NSApp.activate()
+        tasksWindow?.show()
+    }
+
+    /// Unhides and focuses an app for one orchestrator GUI send. While pinned, auto-hide will not conceal it.
+    @discardableResult
+    func revealGuiApp(bundleIdentifier: String) -> Bool {
+        guiPinnedBundles.insert(bundleIdentifier)
+        hiddenBundleIDs.remove(bundleIdentifier)
+        if let app = config.apps.first(where: { $0.bundleIdentifier == bundleIdentifier }) {
+            parkedIDs.remove(app.id)
+        }
+        windowBridge.refreshRunningApplications()
+        guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first else {
+            return false
+        }
+        windowBridge.unhide(running)
+        if windowBridge.isTrusted() {
+            _ = windowBridge.snap(pid: running.processIdentifier, to: config.workspace, raise: true)
+        }
+        _ = running.activate(from: .current, options: [.activateAllWindows])
+        return true
+    }
+
+    func launchGuiApp(appPath: String, completion: @escaping (Bool) -> Void) {
+        let url = URL(fileURLWithPath: appPath)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            completion(false)
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.addsToRecentItems = false
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { running, _ in
+            DispatchQueue.main.async {
+                completion(running != nil)
+            }
+        }
+    }
+
+    func releaseGuiApp(bundleIdentifier: String) {
+        guiPinnedBundles.remove(bundleIdentifier)
     }
 
     func showStrip() {
@@ -843,6 +897,7 @@ final class StageController: ObservableObject {
         stripWindow = strip
         overviewWindow = overview
         settingsWindow = settings
+        tasksWindow = TasksWindowController(stage: self, server: guiJobs)
         statusItem = StatusItemController(stage: self)
     }
 
@@ -997,6 +1052,9 @@ final class StageController: ObservableObject {
         }
         guard let app = config.apps.first(where: { $0.id == id }),
               let running = windowBridge.runningApplication(for: app) else { return }
+        if guiPinnedBundles.contains(app.bundleIdentifier) {
+            return
+        }
         if config.parkInsteadOfHide {
             if windowBridge.park(pid: running.processIdentifier) {
                 parkedIDs.insert(id)

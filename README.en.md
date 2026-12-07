@@ -12,7 +12,7 @@
 
 **AI Stage** is a native macOS workbench that pulls all your local AI clients into one stage. It works with the ChatGPT, Codex, Claude, Gemini, DeepSeek, Cursor, Windsurf, Grok, MiniMax, Doubao, Kimi and Cherry Studio apps already installed on your Mac. A frosted-glass control strip stays on the left edge (or the top) of the screen. You can switch between apps in an immersive single-window mode or compare two side by side. You can also see at a glance which background tasks are running, waiting for review, or finished.
 
-> macOS does not let one process re-parent another app's windows. AI Stage uses the Accessibility API (`AXUIElement` / `AXObserver`), `NSWorkspace` and `CGWindowListCopyWindowInfo` to snap windows, split the screen, auto-hide and sense status. **It never reads the content of your chats.**
+> macOS does not let one process re-parent another app's windows. AI Stage uses the Accessibility API (`AXUIElement` / `AXObserver`), `NSWorkspace` and `CGWindowListCopyWindowInfo` to snap windows, split the screen, auto-hide and sense status. **Status sensing does not read chat text.**
 
 ---
 
@@ -110,7 +110,9 @@ External scripts or agent hooks can also write `~/Library/Application Support/AI
 
 ## Privacy
 
-AI Stage does not read, upload or store the text of your conversations. Status sensing relies on process information, window metadata, Dock badges and, for some clients, read-only local session or log files used only to tell whether a task is active. The app contains no networking code and sends nothing over the network. Notifications are generated on your Mac.
+Status sensing does not read, upload or store the text of your conversations. It uses process information, window metadata, Dock badges and, for some clients, read-only local session or log files, only to tell whether a task is active. Notifications are generated on your Mac.
+
+The optional orchestrator is separate. It listens on `127.0.0.1` only. GUI sending stays off until you name a workspace; for those jobs AI Stage pastes into that workspace and can read the on-screen reply. See [orchestrator/README.md](orchestrator/README.md).
 
 ---
 
@@ -126,6 +128,21 @@ AI Stage does not read, upload or store the text of your conversations. Status s
 - `packaging/`: `Info.plist` and the high-resolution `AppIcon.icns`
 - `assets/`: the icon preview `app-icon.png`
 - `Tests/AIStageCoreTests`: unit tests for geometry, state transitions, badge de-duplication, notification triggers, session parsing and config migration
+- `orchestrator/`: a separate Python service (CLI, local HTTP/SSE, git worktrees, routing). The screen-control half stays in AI Stage.
+
+---
+
+## Multi-agent dispatch
+
+The Tasks item in the menu and overview can send one coding task to Codex, Antigravity, Claude Code, DeepSeek or MiniMax. Each agent works in its own git worktree. The panel compares the diffs and tests, and you choose what to adopt.
+
+```bash
+cd orchestrator
+python3 -m pip install -e .
+python3 -m orch serve
+```
+
+Setup, CLI login and how routing works are in [orchestrator/README.md](orchestrator/README.md).
 
 ---
 

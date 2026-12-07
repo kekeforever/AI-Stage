@@ -1,0 +1,158 @@
+# 多智能体调度
+
+这是 AI Stage 旁边的第一版调度器。你丢进一个编程任务，它决定派给谁、走命令行还是图形界面，让每个智能体在自己的 git worktree 里改代码，再把 diff 和测试结果摆在一起，由你点「采纳」。
+
+调度核心是 Python，不放进 AI Stage 进程里：AI Stage 每次重新签名都会丢掉辅助功能授权，核心分开之后，重装应用不会打断正在跑的任务。碰屏幕的部分留在 AI Stage 里，因为辅助功能授权在那里。
+
+这一版真正能跑通的命令行只有 **Codex**（本机摸底时已经登录）。Antigravity、Claude Code、DeepSeek 的适配器都写了，但登录或密钥还没就绪时会报「不可用」，路由器会跳过它们。MiniMax 没有任务 CLI，图形发送留到下一版，这一版只能定位它的输入框。
+
+## 安装
+
+需要 Python 3.11 或更高版本。唯一的第三方依赖是 PyYAML。
+
+```bash
+cd orchestrator
+python3 -m pip install -e ".[dev]"
+```
+
+可执行文件是 `orch`。没装到 PATH 里时也可以：
+
+```bash
+python3 -m orch --help
+```
+
+状态、令牌和 SQLite 历史默认写在：
+
+- macOS：`~/Library/Application Support/AIStage/`
+- Linux：`~/.local/share/ai-stage/`
+
+这个目录和 AI Stage 的配置在同一处，这样面板能读到令牌。不要把这个目录提交进仓库，里面有本机令牌。
+
+## 配置
+
+默认配置是 `orchestrator/config/agents.yaml`。要改本机路径或打分，复制一份到支持目录的 `orchestrator.yaml`，调度器会优先读它。环境变量 `AI_STAGE_ORCH_CONFIG` 也可以指向一份配置。
+
+这台 Mac 上四个 CLI 都不在 PATH 里，配置里写的是绝对路径：
+
+| 智能体 | 可执行文件 |
+| --- | --- |
+| Codex | `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` |
+| Antigravity | `/Applications/Gemini.app/Contents/Helpers/agy` |
+| Claude Code | `~/Library/Application Support/Claude/claude-code/*/*/claude.app/Contents/MacOS/claude`（版本和哈希会变，用 glob 取最新的） |
+| DeepSeek | `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh` |
+
+Codex 必须显式写模型。`~/.codex/config.toml` 里的默认模型 `gpt-6-astra` 在 ChatGPT 账号下会失败，配置里固定为 `gpt-6-luna`。非交互调用还会带上 `-s workspace-write` 和 `-c approval_policy="never"`，否则它会拒绝需要人工批准的操作。
+
+## 命令
+
+只看会派给谁，不真正执行：
+
+```bash
+orch run "给解析器补一个单元测试" --repo ~/src/my-app --decide-only
+```
+
+真正执行。结束后在隔离目录里跑测试：
+
+```bash
+orch run "给解析器补一个单元测试" --repo ~/src/my-app --test "pytest -q"
+```
+
+策略：`--strategy auto|single|race|pipeline`。`auto` 在省钱或只有一个可用智能体时走单个；难题重构走「方案 → 实现 → 审查」；其他难题且不赶成本时让前两名赛马，用测试结果分先后。
+
+指定某个人：`--agent codex`。只要命令行或只要图形界面：`--mode cli` 或 `--mode gui`。
+
+给 AI Stage 面板用的本地服务（只监听 127.0.0.1）：
+
+```bash
+orch serve
+```
+
+查看谁现在能用：
+
+```bash
+orch agents
+```
+
+采纳某次运行（把隔离分支合并进仓库当前分支）：
+
+```bash
+orch adopt TASK_ID RUN_ID
+```
+
+主工作区有未提交改动时会拒绝采纳，避免盖掉你的文件。
+
+## 路由怎么工作
+
+1. **打标签。** 先用关键词和附件类型：截图、图片、视频会标成需要看图；「重构 / 多文件」是难题；「单元测试」偏容易；「便宜 / 省钱」会压低贵的智能体。可选的第二步是廉价模型分类（配置里 `classifier: llm`），它必须吐出 JSON：`type`、`difficulty`、`language`、`needs_vision`、`cost_sensitive`。分类失败就用规则的结果，不会卡住。
+2. **丢掉不能用的。** 没找到程序、没登录、没有 `DEEPSEEK_API_KEY`、图形发送没打开、或者刚触发额度冷却的，都不参与打分。
+3. **打分。** `技能 × 成功率 − 成本 − 延迟 − 队列 − 图形通道惩罚`。技能是配置里按任务类型写的先验。成功率来自这个类型上的汤普森采样（Beta(1,1) 起步）；把 `defaults.explore` 设成 `false` 就改用后验均值，结果可以复现。图形通道有一点惩罚，所以命令行和图形界面差不多时优先命令行。
+4. **失败就换下一个。** 超时或崩溃会在同一个人身上重试一次，然后再换。登录问题和缺密钥不重试。额度类错误会让这个智能体冷却一段时间（默认 15 分钟）。
+5. **学习。** 每个「智能体 × 任务类型」是一条臂。测试跑了并且通过，记一次成功；没通过记一次失败。你点「采纳」再记一次成功。记在 SQLite 里，下次打分会用到。
+
+diff 和测试都是调度器自己在 worktree 里取的，不听智能体自述。每个运行的分支是 `orch/<任务>/<智能体>`，目录在 `<仓库>/.orchestrator/wt/`。调度器会把 `.orchestrator/` 写进这个仓库的 `.git/info/exclude`，不改你的 `.gitignore`。
+
+## 登录
+
+这些登录只能你自己做，调度器不会代填密钥，也不会把密钥写进仓库。
+
+**Codex**（已经能用）
+
+```bash
+/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex login status
+```
+
+应显示已用 ChatGPT 登录。调用时不要依赖默认模型。
+
+**Antigravity CLI**（还没登录）
+
+```bash
+/Applications/Gemini.app/Contents/Helpers/agy
+```
+
+按它打印的链接在浏览器里完成 Google 登录。`orch agents` 会跑 `agy models` 来判断，未登录时不会消耗额度。图形界面的 Gemini 应用已经在用，和 CLI 登录不是一回事。
+
+**Claude Code**（CLI 未登录）
+
+```bash
+"$HOME/Library/Application Support/Claude/claude-code/"*/*/claude.app/Contents/MacOS/claude auth status
+```
+
+`loggedIn` 为 false 时路由器会跳过。用同一个二进制走它自己的登录流程。
+
+**DeepSeek**（缺 API key）
+
+桌面版是账号登录，无界面模式要的是另一个东西：环境变量 `DEEPSEEK_API_KEY`。不要把 key 写进 yaml。
+
+```bash
+export DEEPSEEK_API_KEY="你的 key"
+orch agents
+```
+
+没这个变量时会显示「缺少 DEEPSEEK_API_KEY」，不会去读 `~/.dsh/.credentials.yaml`。
+
+**MiniMax**
+
+没有能下任务的 CLI。下一版可以按 Antigravity 那个图形适配器的形状补上发送；输入框文案是「输入消息...」。
+
+## 图形界面
+
+AI Stage 在 `127.0.0.1:8766` 收图形任务，一次只做一个。流程是：取消隐藏并放到前台，等大约 3 秒（应用被隐藏时 Electron 的辅助功能树是空的），找到 Antigravity 的 `AXComboBox`「Message input」，把任务放进剪贴板再粘贴，然后把原来的剪贴板放回去，最后按发送或回车。完成与否看 `~/.gemini/antigravity/conversation_summaries.db` 的 `status` / `not_fully_idle`，读不到时退回会话文件的修改时间。能从界面上拿到最后一段回复的话会带回面板；对话正文在库里是 protobuf，不从那里读。
+
+**安全：** 发送默认关闭。在「任务调度」面板里填写目标工作区并打开「允许发送」之后才会发。工作区必须是仓库目录（或它的上级），因为隔离目录在仓库里面。试运行只定位输入框，不粘贴、不发送。调度器不会往别的项目里打字。
+
+重新安装 ad-hoc 签名的 AI Stage 之后，系统会忘掉辅助功能授权，需要在「系统设置 → 隐私与安全性 → 辅助功能」里再允许一次，否则定位和发送都会失败。
+
+## 和 AI Stage 面板
+
+菜单或总览里的「任务调度」会连到 `orch serve`。面板上可以提交任务和仓库、看路由理由、看每个人的进度、并排比较 diff 行数和测试是否通过，再点「采纳」。采纳会合并对应分支，并给这个智能体记一次成功。
+
+面板用轮询拉状态。服务本身同时提供 SSE：`GET /tasks/<id>/events`，请求头 `X-Orch-Token` 的值在支持目录的 `orchestrator.token` 里。除了 `GET /health`，其他接口都要这个头。
+
+## 测试
+
+```bash
+cd orchestrator
+python3 -m pytest
+```
+
+路由、汤普森采样和 git worktree 都有单元测试，在 Linux 上跑，不需要那些 Mac 上的 CLI。真正的 Codex 执行、图形适配器和辅助功能授权，只能在你的 Mac 上验。

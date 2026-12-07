@@ -115,6 +115,9 @@ struct OverviewView: View {
             StageButton(title: "添加应用", systemImage: "plus") {
                 stage.pickAndAddApplications()
             }
+            StageButton(title: "任务调度", systemImage: "arrow.triangle.branch") {
+                stage.openTasks()
+            }
             IconButton(systemImage: "gearshape.fill", help: "偏好设置", size: 30) {
                 stage.openSettings()
             }

@@ -255,6 +255,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let overview = menu.addItem(withTitle: "打开总览工作台", action: #selector(showOverview), keyEquivalent: "")
         overview.target = self
 
+        let tasks = menu.addItem(withTitle: "任务调度…", action: #selector(showTasks), keyEquivalent: "")
+        tasks.target = self
+
         let discover = menu.addItem(withTitle: "扫描已安装的 AI 应用", action: #selector(scanApps), keyEquivalent: "")
         discover.target = self
 
@@ -294,6 +297,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
     @objc private func scanApps() { stage?.discoverInstalledApps() }
     @objc private func showOverview() { stage?.openOverview() }
+    @objc private func showTasks() { stage?.openTasks() }
     @objc private func showSettings() { stage?.openSettings() }
     @objc private func applyPreset(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let preset = WorkspacePreset(rawValue: raw) else { return }

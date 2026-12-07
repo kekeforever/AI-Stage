@@ -12,7 +12,7 @@
 
 **AI Stage** 是专为 macOS 打造的原生多模型聚合工作台。把安装在这台 Mac 上的 ChatGPT、Codex、Claude、Gemini、DeepSeek、Cursor、Windsurf、Grok、MiniMax、豆包、Kimi、Cherry Studio 等本地 AI 客户端收拢进同一块屏幕舞台：左侧（或顶部）是常驻毛玻璃控制条，支持**单窗口沉浸切换**与**左右双栏并排对比**，后台任务运行、等待审核与完成状态一目了然。
 
-> macOS 不允许跨进程重父化其他应用的窗口。AI Stage 基于辅助功能（`AXUIElement` / `AXObserver`）、`NSWorkspace` 与 `CGWindowListCopyWindowInfo` 实现原生窗口吸附、双栏分屏、自动隐藏与状态感知，**绝不读取任何聊天正文内容**。
+> macOS 不允许跨进程重父化其他应用的窗口。AI Stage 基于辅助功能（`AXUIElement` / `AXObserver`）、`NSWorkspace` 与 `CGWindowListCopyWindowInfo` 实现原生窗口吸附、双栏分屏、自动隐藏与状态感知。**状态感知不读取聊天正文。**
 
 ---
 
@@ -118,6 +118,23 @@ swift test
 - `packaging/`：`Info.plist` 与高清 `AppIcon.icns`
 - `assets/`：高清图标预览 `app-icon.png`
 - `Tests/AIStageCoreTests`：覆盖几何布局、状态流转、角标去重、通知触发、会话解析与配置迁移的单元测试套件
+- `orchestrator/`：独立的 Python 调度核心（命令行、本地 HTTP/SSE、git worktree、路由与汤普森采样）。图形界面的点击和粘贴留在 AI Stage 里。
+
+---
+
+## 多智能体调度
+
+总览和菜单里的「任务调度」可以把一个编程任务派给 Codex、Antigravity、Claude Code、DeepSeek 或 MiniMax。每个人在自己的 git worktree 里改代码，面板并排比较 diff 和测试，再由你采纳。
+
+调度核心单独跑，不打进应用包里：
+
+```bash
+cd orchestrator
+python3 -m pip install -e .
+python3 -m orch serve
+```
+
+它只监听 `127.0.0.1`。图形发送默认关闭，必须先指定允许的工作区。安装、各 CLI 的登录方式和路由规则见 [orchestrator/README.md](orchestrator/README.md)。
 
 ---
 
