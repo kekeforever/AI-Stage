@@ -278,21 +278,27 @@ def select_strategy(task: Task, tags: TaskTags, available: int) -> tuple[str, st
     return "single", ""
 
 
+def _role_skill(profile: AgentProfile, role: str, tags: TaskTags) -> float:
+    """Planner uses `plan`, coder uses the task-type skill, reviewer uses `review`.
+
+    Missing `plan` falls back to `default`, not to `review`, so a strong reviewer
+    is not automatically chosen to plan.
+    """
+
+    if role == "code":
+        return profile.skill_for(tags)
+    key = "plan" if role == "plan" else "review"
+    if key in profile.skills:
+        return float(profile.skills[key])
+    return float(profile.skills.get("default", 0.5))
+
+
 def _assign_pipeline(names: list[str], profiles: list[AgentProfile], tags: TaskTags) -> dict[str, str | None]:
     by_name = {profile.name: profile for profile in profiles}
-
-    def review_skill(name: str) -> float:
-        profile = by_name[name]
-        return float(profile.skills.get("review", profile.skills.get("default", 0.5)))
-
-    def task_skill(name: str) -> float:
-        return by_name[name].skill_for(tags)
-
-    planner = max(names, key=review_skill)
-    coder_pool = [name for name in names if name != planner] or names
-    coder = max(coder_pool, key=task_skill)
-    reviewers = [name for name in names if name not in {planner, coder}]
-    reviewer = max(reviewers, key=review_skill) if reviewers else None
+    planner = max(names, key=lambda name: _role_skill(by_name[name], "plan", tags))
+    coder = max(names, key=lambda name: _role_skill(by_name[name], "code", tags))
+    # Fewer people than stages is fine: the best reviewer runs review even if they also planned.
+    reviewer = max(names, key=lambda name: _role_skill(by_name[name], "review", tags))
     return {"plan": planner, "code": coder, "review": reviewer}
 
 

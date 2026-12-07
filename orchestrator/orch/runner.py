@@ -136,41 +136,67 @@ class Orchestrator:
             )
         return rows
 
-    def gc(self, repo: Path | None = None) -> list[str]:
-        """Remove worktrees and orch branches that are not waiting to be adopted."""
+    def gc(self, repo: Path | None = None, apply: bool = False) -> dict:
+        """Preview or delete worktrees this history positively knows are disposable.
 
-        keep_paths: set[str] = set()
-        keep_branches: set[str] = set()
+        Anything on disk that this support directory does not record is kept and reported.
+        `apply` is false by default so a plain `orch gc` cannot delete a race that is
+        still waiting to be adopted in another history database.
+        """
+
         repos: set[Path] = set()
-        removed: list[str] = []
         if repo is not None:
             repos.add(repo.expanduser().resolve())
+        disposable: list[tuple[Path, Worktree]] = []
+        known_paths: set[tuple[str, str]] = set()
+        known_branches: set[tuple[str, str]] = set()
         for run in self.store.all_runs():
             task = self.store.task_row(run["task_id"])
             run_repo = Path(task["repo"]).resolve() if task and task.get("repo") else None
-            if run_repo is not None:
-                repos.add(run_repo)
             path = run.get("worktree")
             branch = run.get("branch")
-            if _keep_for_adoption(task, run):
-                if path:
-                    keep_paths.add(str(Path(path).resolve()))
-                if branch:
-                    keep_branches.add(branch)
+            if run_repo is None or not path or not branch:
                 continue
-            if run_repo is not None and path and branch:
-                self.worktrees.remove(
+            repos.add(run_repo)
+            resolved = str(Path(path).resolve())
+            known_paths.add((str(run_repo), resolved))
+            known_branches.add((str(run_repo), branch))
+            if _keep_for_adoption(task, run):
+                continue
+            disposable.append(
+                (
                     run_repo,
                     Worktree(Path(path), branch, run.get("base_sha") or "", run.get("agent") or ""),
                 )
-                removed.append(str(path))
+            )
+
+        would_remove = [str(item.path) for _repo, item in disposable]
+        would_remove.extend(item.branch for _repo, item in disposable)
+        kept_unknown: list[str] = []
         for item in repos:
-            removed.extend(self.worktrees.sweep(item, keep_paths, keep_branches))
-        unique: list[str] = []
-        for item in removed:
-            if item not in unique:
-                unique.append(item)
-        return unique
+            worktrees, branches = self.worktrees.list_managed(item)
+            repo_key = str(item)
+            for path, branch in worktrees:
+                if (repo_key, str(path)) not in known_paths:
+                    kept_unknown.append(str(path))
+                    if branch and (repo_key, branch) not in known_branches:
+                        kept_unknown.append(branch)
+            for branch in branches:
+                if (repo_key, branch) not in known_branches:
+                    kept_unknown.append(branch)
+
+        removed: list[str] = []
+        if apply:
+            for run_repo, worktree in disposable:
+                self.worktrees.remove(run_repo, worktree)
+                removed.append(str(worktree.path))
+                removed.append(worktree.branch)
+        return {
+            "dry_run": not apply,
+            "would_remove": _unique(would_remove),
+            "removed": _unique(removed),
+            "kept_unknown": _unique(kept_unknown),
+        }
 
     def emit(self, task_id: str, kind: str, message: str, run_id: str | None = None) -> None:
         event = self.store.add_event(task_id, kind, message, run_id=run_id)
@@ -319,7 +345,8 @@ class Orchestrator:
             self.emit(task.id, "progress", f"{display} 不可用：{state.reason}")
             return "unavailable"
         try:
-            worktree = self.worktrees.create(task.repo_path(), task.id, agent, task.base_ref)
+            slot = role if role in {"plan", "code", "review"} else None
+            worktree = self.worktrees.create(task.repo_path(), task.id, agent, task.base_ref, slot=slot)
         except WorktreeError as exc:
             self.emit(task.id, "progress", exc.message)
             return "failed"
@@ -407,14 +434,9 @@ class Orchestrator:
             return
         runs = self.store.runs_for(task.id)
         winner = judge([run for run in runs if run.get("adoptable")]) or judge(runs)
-        ok = any(run["status"] == "ok" for run in runs)
-        self.store.set_task_status(
-            task.id,
-            "finished" if ok else "failed",
-            error=None if ok else "没有智能体成功完成",
-            winner=winner,
-        )
-        self.emit(task.id, "task_finished", "完成" if ok else "没有智能体成功完成")
+        status, error = _task_outcome(runs)
+        self.store.set_task_status(task.id, status, error=error, winner=winner)
+        self.emit(task.id, "task_finished", "完成" if status == "finished" else (error or "失败"))
 
     def _discard_worktree(self, repo: Path, worktree: Worktree, run_id: str) -> None:
         try:
@@ -539,6 +561,23 @@ def _run_is_adoptable(role: str, status: str, files: int) -> bool:
     return status in {"failed", "timeout"} and files > 0
 
 
+def _has_diff(run: dict) -> bool:
+    stats = run.get("diff_stats") or {}
+    return any(int(stats.get(key) or 0) > 0 for key in ("files", "insertions", "deletions"))
+
+
+def _task_outcome(runs: list[dict]) -> tuple[str, str | None]:
+    """A green process with failed tests and an empty diff is not a finished task."""
+
+    any_diff = any(_has_diff(run) for run in runs)
+    tested = [run.get("tests") or {} for run in runs if (run.get("tests") or {}).get("ran")]
+    if tested and not any(item.get("passed") for item in tested) and not any_diff:
+        return "failed", "测试没有通过，也没有产生代码改动"
+    if any(run.get("status") == "ok" for run in runs):
+        return "finished", None
+    return "failed", "没有智能体成功完成"
+
+
 def _keep_for_adoption(task: dict | None, run: dict) -> bool:
     if task is None:
         return False
@@ -547,6 +586,14 @@ def _keep_for_adoption(task: dict | None, run: dict) -> bool:
     if task.get("adopted_run_id") or task["status"] == "cancelled":
         return False
     return bool(run.get("adoptable"))
+
+
+def _unique(items: list[str]) -> list[str]:
+    seen: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.append(item)
+    return seen
 
 
 def _progress_label(status: str) -> str:

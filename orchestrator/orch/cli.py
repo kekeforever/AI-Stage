@@ -47,7 +47,9 @@ def main(argv: list[str] | None = None) -> int:
 
     gc = sub.add_parser("gc", help="清掉不再等待采纳的隔离目录和 orch 分支")
     _add_common(gc)
-    gc.add_argument("--repo", default=None, help="只清理这个仓库；默认清理历史里出现过的仓库")
+    gc.add_argument("--repo", default=None, help="同时查看这个仓库里历史没有记录的隔离目录")
+    gc.add_argument("--dry-run", action="store_true", help="只预览，不删除（这是默认行为）")
+    gc.add_argument("--yes", action="store_true", help="真正删除历史里确认可以丢弃的隔离目录")
 
     dry = sub.add_parser("gui-dryrun", help="让正在运行的 AI Stage 定位输入框，不发送")
     _add_common(dry)
@@ -71,7 +73,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"已采纳：任务 {args.task_id}，运行 {args.run_id}，状态 {view['status']}")
             return 0
         if args.cmd == "gc":
-            return _gc(orchestrator, Path(args.repo).expanduser() if args.repo else None)
+            return _gc(
+                orchestrator,
+                Path(args.repo).expanduser() if args.repo else None,
+                apply=bool(args.yes),
+            )
         return _run(orchestrator, args)
     except OrchestratorError as exc:
         print(exc.message, file=sys.stderr)
@@ -120,14 +126,21 @@ def _serve(config, host, port) -> int:
     return 0
 
 
-def _gc(orchestrator: Orchestrator, repo: Path | None) -> int:
-    removed = orchestrator.gc(repo)
-    if not removed:
-        print("没有需要清理的隔离目录")
-        return 0
-    print(f"已清理 {len(removed)} 项")
-    for item in removed:
-        print(f"- {item}")
+def _gc(orchestrator: Orchestrator, repo: Path | None, apply: bool) -> int:
+    report = orchestrator.gc(repo, apply=apply)
+    if report["dry_run"]:
+        print("预览，不会删除。确认请加 --yes。")
+    targets = report["removed"] if apply else report["would_remove"]
+    if targets:
+        print("将删除：" if report["dry_run"] else "已删除：")
+        for item in targets:
+            print(f"- {item}")
+    else:
+        print("没有历史记录可以丢弃的隔离目录")
+    if report["kept_unknown"]:
+        print("以下目录或分支不在这份历史里，已保留：")
+        for item in report["kept_unknown"]:
+            print(f"- {item}")
     return 0
 
 

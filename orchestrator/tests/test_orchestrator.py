@@ -213,9 +213,9 @@ def test_strategy_selection_and_pipeline_roles(tmp_path):
     assert select_strategy(Task(prompt="x", repo=".", agent="codex"), TaskTags("refactor", "hard"), 3)[0] == "single"
 
     profiles = [
-        AgentProfile("planner", "方案", "cli", "cli", 0.4, 0.5, False, {"default": 0.4, "review": 0.99, "feature": 0.2}),
-        AgentProfile("coder", "实现", "cli", "cli", 0.4, 0.5, False, {"default": 0.5, "review": 0.4, "feature": 0.99}),
-        AgentProfile("reviewer", "审查", "cli", "cli", 0.4, 0.5, False, {"default": 0.5, "review": 0.9, "feature": 0.3}),
+        AgentProfile("planner", "方案", "cli", "cli", 0.4, 0.5, False, {"default": 0.4, "plan": 0.99, "review": 0.2, "feature": 0.2}),
+        AgentProfile("coder", "实现", "cli", "cli", 0.4, 0.5, False, {"default": 0.5, "plan": 0.3, "review": 0.4, "feature": 0.99}),
+        AgentProfile("reviewer", "审查", "cli", "cli", 0.4, 0.5, False, {"default": 0.5, "plan": 0.3, "review": 0.99, "feature": 0.3}),
     ]
     health = {item.name: Health(True, "ok") for item in profiles}
     decision = _route(
@@ -227,6 +227,20 @@ def test_strategy_selection_and_pipeline_roles(tmp_path):
     )
     assert decision.strategy == "pipeline"
     assert decision.roles == {"plan": "planner", "code": "coder", "review": "reviewer"}
+
+    pair = [
+        AgentProfile("planner", "方案", "cli", "cli", 0.2, 0.8, False, {"default": 0.4, "plan": 0.95, "review": 0.9, "feature": 0.3}),
+        AgentProfile("coder", "实现", "cli", "cli", 0.2, 0.8, False, {"default": 0.4, "plan": 0.2, "review": 0.2, "feature": 0.95}),
+    ]
+    two = _route(
+        Task(prompt="实现", repo=".", strategy="pipeline"),
+        pair,
+        {item.name: Health(True, "ok") for item in pair},
+        _bandit(tmp_path),
+        TaskTags("feature", "medium"),
+    )
+    assert two.strategy == "pipeline"
+    assert two.roles == {"plan": "planner", "code": "coder", "review": "planner"}
 
 
 def test_gui_penalty_lets_cli_win_a_tie(tmp_path):
@@ -590,8 +604,8 @@ def test_pipeline_passes_the_plan_to_the_coder(tmp_path):
     planner = FakeWorker("planner", summary="先写 hello.txt")
     coder = FakeWorker("coder", filename="hello.txt", body="hello\n")
     profiles = [
-        AgentProfile("planner", "方案", "cli", "cli", 0.4, 0.5, False, {"default": 0.4, "review": 0.99, "feature": 0.2}),
-        AgentProfile("coder", "实现", "cli", "cli", 0.4, 0.5, False, {"default": 0.5, "review": 0.3, "feature": 0.99}),
+        AgentProfile("planner", "方案", "cli", "cli", 0.4, 0.5, False, {"default": 0.4, "plan": 0.99, "review": 0.99, "feature": 0.2}),
+        AgentProfile("coder", "实现", "cli", "cli", 0.4, 0.5, False, {"default": 0.5, "plan": 0.2, "review": 0.3, "feature": 0.99}),
     ]
     config = _config(tmp_path, profiles)
     orchestrator = Orchestrator(config, Store(config.support_dir / "history.sqlite"), [planner, coder])
@@ -770,10 +784,15 @@ def test_failed_run_is_removed_and_gc_sweeps_leftover_branches(tmp_path):
     branches = subprocess.check_output(["git", "-C", str(repo), "branch"], text=True)
     assert "orch/" not in branches
     subprocess.check_call(["git", "-C", str(repo), "branch", "orch/leftover"])
-    removed = orchestrator.gc(repo)
-    assert "orch/leftover" in removed
+    preview = orchestrator.gc(repo)
+    assert preview["dry_run"] is True
+    assert preview["removed"] == []
+    assert "orch/leftover" in preview["kept_unknown"]
+    applied = orchestrator.gc(repo, apply=True)
+    assert "orch/leftover" in applied["kept_unknown"]
+    assert "orch/leftover" not in applied["removed"]
     branches = subprocess.check_output(["git", "-C", str(repo), "branch"], text=True)
-    assert "orch/leftover" not in branches
+    assert "orch/leftover" in branches
 
 
 def _script(path: Path, body: str) -> Path:
@@ -825,9 +844,9 @@ def test_script_agents_race_and_pipeline(tmp_path):
     assert loser["tests"]["passed"] is False
 
     pipe_profiles = [
-        profile("planner", "方案", plan, review=0.99, feature=0.2),
-        profile("coder", "实现", code, review=0.3, feature=0.99),
-        profile("reviewer", "审查", review, review=0.9, feature=0.3),
+        profile("planner", "方案", plan, plan=0.99, review=0.2, feature=0.2),
+        profile("coder", "实现", code, plan=0.2, review=0.3, feature=0.99),
+        profile("reviewer", "审查", review, plan=0.2, review=0.9, feature=0.3),
     ]
     pipe_config = _config(tmp_path / "pipe", pipe_profiles)
     pipeline = Orchestrator(
@@ -891,6 +910,143 @@ def test_gui_dry_run_does_not_send(tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_two_agents_still_run_plan_code_and_review(tmp_path):
+    from orch.runner import Orchestrator
+    from orch.workers import build_workers
+
+    planner = _script(
+        tmp_path / "planner.sh",
+        "#!/bin/sh\nif printf '%s' \"$ORCH_PROMPT\" | grep -q 审查; then printf 'LGTM\\n'; else printf 'PLAN-MARKER\\n'; fi\n",
+    )
+    coder = _script(
+        tmp_path / "coder.sh",
+        "#!/bin/sh\nif printf '%s' \"$ORCH_PROMPT\" | grep -q PLAN-MARKER; then printf 'hello\\n' > hello.txt; fi\nprintf 'coded\\n'\n",
+    )
+    repo = tmp_path / "repo"
+    init_repo(repo)
+
+    def profile(name, display, script, **skills):
+        table = {"default": 0.4, "feature": 0.4, "review": 0.4, "plan": 0.4}
+        table.update(skills)
+        return AgentProfile(name, display, "cli", "cli", 0.1, 0.9, False, table, script=str(script))
+
+    profiles = [
+        profile("planner", "方案", planner, plan=0.95, review=0.9, feature=0.2),
+        profile("coder", "实现", coder, plan=0.2, review=0.2, feature=0.95),
+    ]
+    config = _config(tmp_path / "support", profiles)
+    orchestrator = Orchestrator(config, Store(config.support_dir / "history.sqlite"), build_workers(config))
+    view = orchestrator.submit(Task(prompt="实现一个文件", repo=str(repo), strategy="pipeline"), background=False)
+    assert view["status"] == "finished"
+    assert view["roles"] == {"plan": "planner", "code": "coder", "review": "planner"}
+    roles = {run["role"]: run for run in view["runs"]}
+    assert set(roles) == {"plan", "code", "review"}
+    assert "PLAN-MARKER" in roles["plan"]["summary"]
+    assert roles["code"]["diff_stats"]["files"] == 1
+    assert "LGTM" in roles["review"]["summary"]
+    assert roles["plan"]["worktree"] != roles["review"]["worktree"]
+
+
+def test_failed_tests_and_empty_diff_fail_single_and_race(tmp_path):
+    from orch.runner import Orchestrator
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    empty = FakeWorker("codex")
+    profile = AgentProfile("codex", "Codex", "cli", "cli", 0.2, 0.9, False, {"default": 0.9, "feature": 0.9})
+    config = _config(tmp_path / "single", [profile])
+    single = Orchestrator(config, Store(config.support_dir / "history.sqlite"), [empty])
+    view = single.submit(
+        Task(prompt="实现", repo=str(repo), test_cmd="grep -q nope nope.txt", strategy="single"),
+        background=False,
+    )
+    assert view["status"] == "failed"
+    assert view["error"] == "测试没有通过，也没有产生代码改动"
+
+    writer = FakeWorker("codex", filename="kept.txt", body="kept\n")
+    kept_config = _config(tmp_path / "kept", [profile])
+    kept = Orchestrator(kept_config, Store(kept_config.support_dir / "history.sqlite"), [writer])
+    kept_view = kept.submit(
+        Task(prompt="实现", repo=str(repo), test_cmd="grep -q nope kept.txt", strategy="single"),
+        background=False,
+    )
+    assert kept_view["status"] == "finished"
+    assert kept_view["runs"][0]["diff_stats"]["files"] == 1
+
+    first = FakeWorker("one")
+    second = FakeWorker("two")
+    race_profiles = [
+        AgentProfile("one", "甲", "cli", "cli", 0.2, 0.9, False, {"default": 0.8, "feature": 0.8}),
+        AgentProfile("two", "乙", "cli", "cli", 0.2, 0.9, False, {"default": 0.7, "feature": 0.7}),
+    ]
+    race_config = _config(tmp_path / "race", race_profiles)
+    race = Orchestrator(race_config, Store(race_config.support_dir / "history.sqlite"), [first, second])
+    raced = race.submit(
+        Task(prompt="实现", repo=str(repo), test_cmd="grep -q nope nope.txt", strategy="race"),
+        background=False,
+    )
+    assert raced["strategy"] == "race"
+    assert raced["status"] == "failed"
+    assert raced["error"] == "测试没有通过，也没有产生代码改动"
+    assert all(run["diff_stats"]["files"] == 0 for run in raced["runs"])
+
+
+def test_gc_keeps_unknown_worktrees_and_dry_run_is_the_default(tmp_path):
+    from orch.runner import Orchestrator
+    from orch.worktree import WorktreeManager
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    manager = WorktreeManager()
+    disposable = manager.create(repo, "task_old", "codex")
+    (disposable.path / "old.txt").write_text("old\n", encoding="utf-8")
+    waiting = manager.create(repo, "task_race", "good")
+    (waiting.path / "keep.txt").write_text("keep\n", encoding="utf-8")
+
+    config = _config(tmp_path / "known", [])
+    store = Store(config.support_dir / "history.sqlite")
+    task = Task(prompt="旧的失败", repo=str(repo), id="task_old")
+    store.create_task(task)
+    store.set_task_status(task.id, "failed", error="失败")
+    store.create_run(
+        {
+            "id": "run_old",
+            "task_id": task.id,
+            "agent": "codex",
+            "display_name": "Codex",
+            "role": "single",
+            "status": "failed",
+            "worktree": str(disposable.path),
+            "branch": disposable.branch,
+            "base_sha": disposable.base_sha,
+            "adoptable": False,
+            "started_at": "2026-01-01T00:00:00Z",
+        }
+    )
+    orchestrator = Orchestrator(config, store, [])
+    preview = orchestrator.gc(repo)
+    assert preview["dry_run"] is True
+    assert preview["removed"] == []
+    assert str(disposable.path) in preview["would_remove"]
+    assert disposable.branch in preview["would_remove"]
+    assert str(waiting.path) in preview["kept_unknown"]
+    assert disposable.path.exists() and waiting.path.exists()
+
+    applied = orchestrator.gc(repo, apply=True)
+    assert str(disposable.path) in applied["removed"]
+    assert not disposable.path.exists()
+    assert waiting.path.exists()
+    branches = subprocess.check_output(["git", "-C", str(repo), "branch"], text=True)
+    assert disposable.branch not in branches
+    assert waiting.branch in branches
+
+    empty = Orchestrator(_config(tmp_path / "empty", []), Store(tmp_path / "empty" / "history.sqlite"), [])
+    wiped = empty.gc(repo, apply=True)
+    assert wiped["removed"] == []
+    assert str(waiting.path) in wiped["kept_unknown"]
+    assert waiting.path.exists()
 
 
 def test_mock_script_loads_from_config(tmp_path):

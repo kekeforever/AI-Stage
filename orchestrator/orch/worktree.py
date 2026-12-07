@@ -45,21 +45,31 @@ class WorktreeManager:
         self._guard = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
 
-    def create(self, repo: Path, task_id: str, agent: str, base_ref: str = "HEAD") -> Worktree:
+    def create(self, repo: Path, task_id: str, agent: str, base_ref: str = "HEAD", slot: str | None = None) -> Worktree:
         repo = repo.expanduser().resolve()
         self._ensure_repo(repo)
-        if not _safe_segment(task_id) or not _safe_segment(agent):
+        label = agent if not slot else f"{agent}-{slot}"
+        if not _safe_segment(task_id) or not _safe_segment(label):
             raise WorktreeError("任务或智能体名称含有不能用于分支的字符")
         with self._repo_lock(repo):
             self._ensure_excluded(repo)
             base_sha = self._git(repo, "rev-parse", "--verify", base_ref).strip()
-            branch = f"orch/{task_id}/{agent}"
-            path = repo / ".orchestrator" / "wt" / f"{task_id}-{agent}"
+            branch = f"orch/{task_id}/{label}"
+            path = repo / ".orchestrator" / "wt" / f"{task_id}-{label}"
             if path.exists():
                 raise WorktreeError(f"隔离目录已存在：{path}")
             path.parent.mkdir(parents=True, exist_ok=True)
             self._git(repo, "worktree", "add", "-b", branch, str(path), base_sha)
         return Worktree(path=path, branch=branch, base_sha=base_sha, agent=agent)
+
+    def list_managed(self, repo: Path) -> tuple[list[tuple[Path, str]], list[str]]:
+        """Worktrees under `.orchestrator/wt` and local `orch/` branches. Read-only."""
+
+        repo = repo.expanduser().resolve()
+        if not self._is_work_tree(repo):
+            return [], []
+        root = (repo / ".orchestrator" / "wt").resolve()
+        return self._orchestrator_worktrees(repo, root), self._orch_branches(repo)
 
     def collect(self, worktree: Worktree) -> CollectedDiff:
         with self._repo_lock(worktree.path):
@@ -157,34 +167,6 @@ class WorktreeManager:
         repo = repo.expanduser().resolve()
         with self._repo_lock(repo):
             self._remove_unlocked(repo, worktree.path, worktree.branch)
-
-    def sweep(self, repo: Path, keep_paths: set[str], keep_branches: set[str]) -> list[str]:
-        """Delete orchestrator worktrees and orch/* branches that are not waiting to be adopted."""
-
-        repo = repo.expanduser().resolve()
-        if not self._is_work_tree(repo):
-            return []
-        removed: list[str] = []
-        with self._repo_lock(repo):
-            root = (repo / ".orchestrator" / "wt").resolve()
-            for path, branch in self._orchestrator_worktrees(repo, root):
-                if str(path) in keep_paths:
-                    continue
-                self._remove_unlocked(repo, path, branch if branch not in keep_branches else "")
-                removed.append(str(path))
-                if branch and branch not in keep_branches:
-                    removed.append(branch)
-            for branch in self._orch_branches(repo):
-                if branch in keep_branches:
-                    continue
-                subprocess.run(
-                    ["git", "-C", str(repo), "branch", "-D", branch],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                removed.append(branch)
-        return removed
 
     def _remove_unlocked(self, repo: Path, path: Path, branch: str) -> None:
         subprocess.run(
