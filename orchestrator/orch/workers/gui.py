@@ -191,7 +191,12 @@ def gui_dry_run(config: AppConfig, agent: str, timeout: float = 45) -> dict:
         timeout=5,
     )
     if code == 0:
-        return {"state": "failed", "error": body.get("error") or "AI Stage 的图形界面服务没开", "progress": ""}
+        # 连不上时 urllib 的原文是英文的 <urlopen error ...>，换成能看懂的说明。
+        detail = str(body.get("error") or "")
+        message = "AI Stage 的图形界面服务没开（127.0.0.1:%d 连不上）。请先启动带调度功能的新版 AI Stage。" % config.gui_port
+        if detail and "Connection refused" not in detail:
+            message += f"（{detail}）"
+        return {"state": "failed", "error": message, "progress": ""}
     if code >= 400:
         return {"state": "failed", "error": str(body.get("error") or "试运行被拒绝"), "progress": ""}
     deadline = time.time() + timeout
