@@ -2,7 +2,13 @@
 
 [简体中文](README.md) | **English**
 
-<!-- demo gif: assets/demo.gif -->
+<p align="center">
+  <img src="assets/demo.gif" alt="AI Stage demo" width="960">
+</p>
+
+<p align="center">
+  <a href="https://github.com/kekeforever/AI-Stage/releases/download/v1.2.0/AI-Stage-promo-1080p.mp4">🎬 HD promo video (1080p MP4)</a>
+</p>
 
 **AI Stage** is a native macOS workbench that pulls all your local AI clients into one stage. It works with the ChatGPT, Codex, Claude, Gemini, DeepSeek, Cursor, Windsurf, Grok, MiniMax, Doubao, Kimi and Cherry Studio apps already installed on your Mac. A frosted-glass control strip stays on the left edge (or the top) of the screen. You can switch between apps in an immersive single-window mode or compare two side by side. You can also see at a glance which background tasks are running, waiting for review, or finished.
 

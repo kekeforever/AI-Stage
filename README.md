@@ -2,7 +2,13 @@
 
 **简体中文** | [English](README.en.md)
 
-<!-- demo gif: assets/demo.gif -->
+<p align="center">
+  <img src="assets/demo.gif" alt="AI Stage 演示" width="960">
+</p>
+
+<p align="center">
+  <a href="https://github.com/kekeforever/AI-Stage/releases/download/v1.2.0/AI-Stage-promo-1080p.mp4">🎬 高清宣传片（1080p MP4）</a>
+</p>
 
 **AI Stage** 是专为 macOS 打造的原生多模型聚合工作台。把安装在这台 Mac 上的 ChatGPT、Codex、Claude、Gemini、DeepSeek、Cursor、Windsurf、Grok、MiniMax、豆包、Kimi、Cherry Studio 等本地 AI 客户端收拢进同一块屏幕舞台：左侧（或顶部）是常驻毛玻璃控制条，支持**单窗口沉浸切换**与**左右双栏并排对比**，后台任务运行、等待审核与完成状态一目了然。
 
