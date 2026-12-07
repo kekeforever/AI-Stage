@@ -93,6 +93,8 @@ class Orchestrator:
             raise OrchestratorError("找不到这次运行", 404)
         if not run.get("worktree") or not run.get("branch") or not run.get("base_sha"):
             raise OrchestratorError("这次运行没有可合并的隔离目录")
+        if view.get("adopted_run_id"):
+            raise OrchestratorError("这个任务已经采纳过了，不能重复采纳")
         worktree = Worktree(Path(run["worktree"]), run["branch"], run["base_sha"], run["agent"])
         outcome = self.worktrees.adopt(Path(view["repo"]), worktree)
         if not outcome.ok:

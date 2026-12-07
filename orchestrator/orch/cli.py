@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             return _print_agents(orchestrator, args.json)
         if args.cmd == "adopt":
             view = orchestrator.adopt(args.task_id, args.run_id)
-            print(view["explanation"] or "已采纳")
+            print(f"已采纳：任务 {args.task_id}，运行 {args.run_id}，状态 {view['status']}")
             return 0
         return _run(orchestrator, args)
     except OrchestratorError as exc:

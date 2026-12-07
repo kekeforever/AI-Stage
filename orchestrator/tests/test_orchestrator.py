@@ -526,6 +526,36 @@ def test_runner_fallback_retry_and_adopt(tmp_path):
     assert orchestrator.bandit.mean("deepseek", "feature") > 2 / 3
 
 
+def test_adopt_twice_is_rejected_and_does_not_reward_again(tmp_path):
+    import pytest
+    from orch.runner import Orchestrator, OrchestratorError
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    worker = FakeWorker("codex", filename="added.txt", body="added\n")
+    profiles = [AgentProfile("codex", "Codex", "cli", "cli", 0.2, 0.9, False, {"default": 0.9})]
+    config = _config(tmp_path, profiles)
+    store = Store(config.support_dir / "history.sqlite")
+    orchestrator = Orchestrator(config, store, [worker])
+    view = orchestrator.submit(Task(prompt="实现 hello", repo=str(repo)), background=False)
+    run = view["runs"][0]
+    orchestrator.adopt(view["id"], run["id"])
+    arms_before = store_arms(config)
+    with pytest.raises(OrchestratorError):
+        orchestrator.adopt(view["id"], run["id"])
+    assert store_arms(config) == arms_before
+
+
+def store_arms(config):
+    import sqlite3
+
+    conn = sqlite3.connect(config.support_dir / "history.sqlite")
+    try:
+        return conn.execute("SELECT agent, task_type, alpha, beta FROM bandit_arms ORDER BY 1, 2").fetchall()
+    finally:
+        conn.close()
+
+
 def test_race_judge_prefers_the_run_whose_tests_pass(tmp_path):
     from orch.runner import Orchestrator
 

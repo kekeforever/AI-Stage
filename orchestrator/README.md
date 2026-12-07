@@ -10,10 +10,16 @@
 
 需要 Python 3.11 或更高版本。唯一的第三方依赖是 PyYAML。
 
+建议用虚拟环境装，不要装进系统 Python。macOS 自带的 `python3` 是 3.9，版本不够；这台 Mac 上 Homebrew 的 Python 3.12 在 `/opt/homebrew/bin/python3.12`。
+
 ```bash
 cd orchestrator
-python3 -m pip install -e ".[dev]"
+/opt/homebrew/bin/python3.12 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+.venv/bin/orch --help
 ```
+
+（`.venv/` 已经在 `.gitignore` 里。）
 
 可执行文件是 `orch`。没装到 PATH 里时也可以：
 
@@ -79,7 +85,7 @@ orch agents
 orch adopt TASK_ID RUN_ID
 ```
 
-主工作区有未提交改动时会拒绝采纳，避免盖掉你的文件。
+主工作区有未提交改动时会拒绝采纳，避免盖掉你的文件。同一个任务已经采纳过之后，再采纳会被拒绝，不会重复给这个智能体记成功。
 
 ## 路由怎么工作
 
