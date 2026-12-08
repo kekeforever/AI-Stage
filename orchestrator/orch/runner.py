@@ -43,6 +43,7 @@ class Orchestrator:
         self.hub = EventHub()
         self._router_key = ""
         self._cancel: dict[str, threading.Event] = {}
+        self._recent_submits: list[tuple[float, str, str]] = []
         self._lock = threading.Lock()
 
     @classmethod
@@ -61,8 +62,22 @@ class Orchestrator:
         )
 
     def submit(self, task: Task, background: bool = False) -> dict:
+        fingerprint = "\n".join([task.prompt.strip(), task.project.strip(), task.strategy, task.agent or ""])
+        now = time.monotonic()
+        with self._lock:
+            self._recent_submits = [item for item in self._recent_submits if now - item[0] <= 3]
+            for _, key, task_id in reversed(self._recent_submits):
+                if key != fingerprint:
+                    continue
+                try:
+                    existing = self.store.task_view(task_id)
+                except KeyError:
+                    continue
+                if existing["status"] in {"queued", "running"}:
+                    return existing
         self.store.create_task(task)
         with self._lock:
+            self._recent_submits.append((time.monotonic(), fingerprint, task.id))
             self._cancel[task.id] = threading.Event()
         if background:
             threading.Thread(target=self._execute, args=(task,), name=f"orch-{task.id}", daemon=True).start()

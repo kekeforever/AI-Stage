@@ -76,12 +76,12 @@ enum BundledClients {
       },
       "input": {
         "role": "AXTextArea",
-        "description": "Work with ChatGPT",
+        "descriptions": ["Do anything", "Work with ChatGPT"],
         "value_settable": true,
         "empty_unreliable": false
       },
       "send": {"labels": ["Send"], "fallback": "return"},
-      "mode": {"popup_description": "Switch mode", "option": "Codex"},
+      "mode": {"popup_description": "Switch mode", "option": "Codex", "skip_when_contains": "current mode: Codex"},
       "completion": {
         "kind": "ax_buttons",
         "path": "",
@@ -119,7 +119,7 @@ enum BundledClients {
       },
       "input": {
         "role": "AXTextArea",
-        "description": "Message or run a task",
+        "descriptions": ["Describe what you want to build", "Message or run a task"],
         "value_settable": true,
         "empty_unreliable": false
       },

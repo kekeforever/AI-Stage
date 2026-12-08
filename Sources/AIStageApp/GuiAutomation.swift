@@ -10,6 +10,7 @@ struct AxMatch {
     var detail: String
     var value: String
     var enabled: Bool
+    var depth: Int
     var element: AXUIElement
 }
 
@@ -22,22 +23,26 @@ enum AxTree {
     }
 
     static func find(in root: AXUIElement, role: String, label: String) -> AxMatch? {
-        var remaining = 4000
+        find(in: root, role: role, labels: label.isEmpty ? [] : [label])
+    }
+
+    static func find(in root: AXUIElement, role: String, labels: [String]) -> AxMatch? {
+        var remaining = AxSearch.nodeBudget
         func walk(_ element: AXUIElement, depth: Int) -> AxMatch? {
-            if remaining <= 0 || depth > 30 { return nil }
+            if remaining <= 0 || depth > AxSearch.maxDepth { return nil }
             remaining -= 1
             let nodeRole = string(element, "AXRole") ?? ""
             let title = string(element, "AXTitle") ?? ""
             let detail = string(element, "AXDescription") ?? ""
             let value = string(element, "AXValue") ?? ""
-            let haystack = "\(title)\n\(detail)"
-            if nodeRole == role && (label.isEmpty || haystack.localizedCaseInsensitiveContains(label)) {
+            if nodeRole == role && AxSearch.labelMatches(title: title, detail: detail, labels: labels) {
                 return AxMatch(
                     role: nodeRole,
                     title: title.isEmpty ? detail : title,
                     detail: detail,
                     value: value,
                     enabled: bool(element, "AXEnabled"),
+                    depth: depth,
                     element: element
                 )
             }
@@ -49,39 +54,43 @@ enum AxTree {
         return walk(root, depth: 0)
     }
 
-    static func findButton(in root: AXUIElement, labels: [String]) -> AxMatch? {
-        var remaining = 4000
-        func walk(_ element: AXUIElement, depth: Int) -> AxMatch? {
-            if remaining <= 0 || depth > 30 { return nil }
-            remaining -= 1
-            let nodeRole = string(element, "AXRole") ?? ""
-            let title = string(element, "AXTitle") ?? ""
-            let detail = string(element, "AXDescription") ?? ""
-            let haystack = "\(title)\n\(detail)"
-            if nodeRole == "AXButton" && labels.contains(where: { haystack.localizedCaseInsensitiveContains($0) }) {
-                return AxMatch(
-                    role: nodeRole,
-                    title: title.isEmpty ? detail : title,
-                    detail: detail,
-                    value: "",
-                    enabled: bool(element, "AXEnabled"),
-                    element: element
-                )
+    /// Look inside each window, then fall back to the only editable field of that role.
+    static func findInput(in application: AXUIElement, role: String, labels: [String]) -> AxMatch? {
+        let scopes = windows(in: application)
+        let roots = scopes.isEmpty ? [application] : scopes
+        for window in roots {
+            if let found = find(in: window, role: role, labels: labels) {
+                return found
             }
-            for child in children(element) {
-                if let found = walk(child, depth: depth + 1) { return found }
-            }
-            return nil
         }
-        return walk(root, depth: 0)
+        let focused = focusedWindow(in: application) ?? scopes.first ?? application
+        let matches = collect(in: focused, role: role).filter(\.enabled)
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    static func findButton(in root: AXUIElement, labels: [String]) -> AxMatch? {
+        let windows = windows(in: root)
+        let scopes = windows.isEmpty ? [root] : windows
+        for window in scopes {
+            if let found = find(in: window, role: "AXButton", labels: labels) {
+                return found
+            }
+        }
+        return find(in: root, role: "AXButton", labels: labels)
+    }
+
+    static func focusedWindow(in application: AXUIElement) -> AXUIElement? {
+        guard let raw = copy(application, "AXFocusedWindow") else { return nil }
+        guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        return (raw as! AXUIElement)
     }
 
     /// Last few static texts, skipping the input label. Used only after an orchestrator send.
     static func tailText(in root: AXUIElement, excluding label: String) -> String {
         var lines: [String] = []
-        var remaining = 4000
+        var remaining = AxSearch.nodeBudget
         func walk(_ element: AXUIElement, depth: Int) {
-            if remaining <= 0 || depth > 25 || lines.count > 48 { return }
+            if remaining <= 0 || depth > AxSearch.maxDepth || lines.count > 48 { return }
             remaining -= 1
             let role = string(element, "AXRole") ?? ""
             if role == "AXStaticText" {
@@ -132,6 +141,34 @@ enum AxTree {
         if let value = raw as? Bool { return value }
         if let number = raw as? NSNumber { return number.boolValue }
         return false
+    }
+
+    private static func collect(in root: AXUIElement, role: String) -> [AxMatch] {
+        var remaining = AxSearch.nodeBudget
+        var found: [AxMatch] = []
+        func walk(_ element: AXUIElement, depth: Int) {
+            if remaining <= 0 || depth > AxSearch.maxDepth { return }
+            remaining -= 1
+            let nodeRole = string(element, "AXRole") ?? ""
+            if nodeRole == role {
+                let title = string(element, "AXTitle") ?? ""
+                let detail = string(element, "AXDescription") ?? ""
+                found.append(AxMatch(
+                    role: nodeRole,
+                    title: title.isEmpty ? detail : title,
+                    detail: detail,
+                    value: string(element, "AXValue") ?? "",
+                    enabled: bool(element, "AXEnabled"),
+                    depth: depth,
+                    element: element
+                ))
+            }
+            for child in children(element) {
+                walk(child, depth: depth + 1)
+            }
+        }
+        walk(root, depth: 0)
+        return found
     }
 
     private static func children(_ element: AXUIElement) -> [AXUIElement] {

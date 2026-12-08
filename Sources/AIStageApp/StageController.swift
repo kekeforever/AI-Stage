@@ -778,14 +778,14 @@ final class StageController: ObservableObject {
         return true
     }
 
-    func launchGuiApp(appPath: String, completion: @escaping (Bool) -> Void) {
+    func launchGuiApp(appPath: String, background: Bool = false, completion: @escaping (Bool) -> Void) {
         let url = URL(fileURLWithPath: appPath)
         guard FileManager.default.fileExists(atPath: url.path) else {
             completion(false)
             return
         }
         let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
+        configuration.activates = !background
         configuration.addsToRecentItems = false
         NSWorkspace.shared.openApplication(at: url, configuration: configuration) { running, _ in
             DispatchQueue.main.async {

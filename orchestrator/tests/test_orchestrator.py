@@ -28,8 +28,10 @@ def test_client_profiles_cover_the_desktop_apps():
     assert antigravity["input"]["description"] == "Message input"
     assert antigravity["send"]["labels"] == ["Send", "发送"]
     assert clients["codex"].raw["mode"]["option"] == "Codex"
-    assert clients["codex"].raw["input"]["description"] == "Work with ChatGPT"
+    assert clients["codex"].raw["mode"]["skip_when_contains"] == "current mode: Codex"
+    assert clients["codex"].raw["input"]["descriptions"] == ["Do anything", "Work with ChatGPT"]
     assert clients["deepseek"].raw["new_chat"]["buttons"] == ["New session"]
+    assert clients["deepseek"].raw["input"]["descriptions"][0] == "Describe what you want to build"
     assert clients["deepseek"].raw["completion"]["kind"] == "lock_gone"
     assert clients["minimax"].raw["input"]["empty_unreliable"] is True
     assert "新建任务" in clients["minimax"].raw["new_chat"]["buttons"]
@@ -154,6 +156,37 @@ def test_gui_strategies_do_not_need_a_git_repo(tmp_path):
     assert [call.profile["id"] if False else call.client_id for call in stages]
     assert any("方案" in call.prompt for call in stages[1:])
     assert stages[0].prompt.split("任务：", 1)[-1].strip() in stages[1].prompt
+
+
+def test_identical_submit_within_a_few_seconds_is_reused(tmp_path):
+    config = load_config(support=tmp_path)
+    config.explore = False
+
+    class BlockingBridge(ReadyBridge):
+        def __init__(self, config):
+            super().__init__(config)
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def run(self, request, cancel):
+            self.calls.append(request)
+            self.started.set()
+            self.release.wait(2)
+            from orch.models import WorkerOutput
+
+            return WorkerOutput(status="ok", summary="一次就够")
+
+    bridge = BlockingBridge(config)
+    orchestrator = Orchestrator(config, Store(tmp_path / "history.sqlite"), bridge)
+    task = Task(prompt="不要重复提交", strategy="single", agent="codex")
+    first = orchestrator.submit(task, background=True)
+    assert bridge.started.wait(2)
+    second = orchestrator.submit(Task(prompt="不要重复提交", strategy="single", agent="codex"), background=True)
+    third = orchestrator.submit(Task(prompt="不要重复提交", strategy="single", agent="codex"), background=True)
+    assert second["id"] == first["id"]
+    assert third["id"] == first["id"]
+    assert len(bridge.calls) == 1
+    bridge.release.set()
 
 
 def test_feedback_updates_the_bandit(tmp_path):

@@ -228,6 +228,7 @@ final class OrchestratorModel: ObservableObject {
     @Published var showKey = false
     @Published var keyDraft = ""
     @Published var keyNote = ""
+    @Published var keyConfigured = false
     private var client = OrchestratorClient.load()
     private var poll: Task<Void, Never>?
     private let server: GuiJobServer
@@ -237,6 +238,7 @@ final class OrchestratorModel: ObservableObject {
     }
 
     func refresh() async {
+        keyConfigured = KeychainStore.loadDeepSeekKey() != nil
         client = OrchestratorClient.load()
         connected = await client.health()
         guard connected else { return }
@@ -250,13 +252,13 @@ final class OrchestratorModel: ObservableObject {
     }
 
     func submit() async {
+        guard !submitting else { return }
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             banner = "先写任务内容"
             return
         }
         submitting = true
-        defer { submitting = false }
         do {
             let created = try await client.create(
                 prompt: text,
@@ -266,8 +268,13 @@ final class OrchestratorModel: ObservableObject {
             )
             task = created
             banner = ""
+            if ["finished", "failed", "cancelled", "decided"].contains(created.status) {
+                submitting = false
+                return
+            }
             startPolling(created.id)
         } catch {
+            submitting = false
             banner = error.localizedDescription
         }
     }
@@ -290,23 +297,26 @@ final class OrchestratorModel: ObservableObject {
         Task { await refresh() }
     }
 
-    func saveKey() async {
+    @discardableResult
+    func saveKey() async -> Bool {
         let saved = KeychainStore.saveDeepSeekKey(keyDraft)
         guard saved else {
             keyNote = "没能写入钥匙串"
-            return
+            keyConfigured = KeychainStore.loadDeepSeekKey() != nil
+            return false
         }
-        do {
-            try await client.saveRouterKey(keyDraft)
-            keyNote = "已保存到钥匙串，并交给正在运行的调度核心"
-        } catch {
-            keyNote = "已保存到钥匙串。调度核心起来之后会带上这把密钥。"
-        }
+        keyConfigured = KeychainStore.loadDeepSeekKey() != nil
         keyDraft = ""
+        do {
+            try await client.saveRouterKey(KeychainStore.loadDeepSeekKey() ?? "")
+            keyNote = "已保存到钥匙串，正在让调度核心重新读取"
+        } catch {
+            keyNote = "已保存到钥匙串，正在重启调度核心"
+        }
+        return true
     }
 
-    func testKey() async {
-        await saveKey()
+    func testSavedKey() async {
         do {
             keyNote = try await client.testRouter()
         } catch {
@@ -327,7 +337,10 @@ final class OrchestratorModel: ObservableObject {
                 guard let self else { return }
                 guard let latest = try? await self.client.task(id) else { continue }
                 self.task = latest
-                if ["finished", "failed", "cancelled", "decided"].contains(latest.status) { return }
+                if ["finished", "failed", "cancelled", "decided"].contains(latest.status) {
+                    self.submitting = false
+                    return
+                }
             }
         }
     }
@@ -450,6 +463,10 @@ struct OrchestratorPanel: View {
                     }
                     .frame(maxWidth: 180)
                 }
+                Text(model.keyConfigured ? "路由密钥：已设置" : "路由密钥：未设置")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(model.keyConfigured ? Color(red: 0.12, green: 0.62, blue: 0.38) : .orange)
+                StageButton(title: "路由密钥", systemImage: "key", compact: true) { model.showKey = true }
                 Spacer()
                 StageButton(title: model.submitting ? "提交中" : "提交", systemImage: "paperplane.fill", prominent: true) {
                     Task { await model.submit() }
@@ -579,9 +596,23 @@ struct OrchestratorPanel: View {
             SecureField("sk-...", text: $model.keyDraft)
                 .textFieldStyle(.roundedBorder)
             HStack {
-                StageButton(title: "保存", systemImage: "key", prominent: true) { Task { await model.saveKey() } }
+                StageButton(title: "保存", systemImage: "key", prominent: true) {
+                    Task {
+                        if await model.saveKey() {
+                            core.configuredCommand = stage.config.orchestratorCommand
+                            core.restart()
+                        }
+                    }
+                }
                 StageButton(title: "测试连接", systemImage: "antenna.radiowaves.left.and.right", compact: true) {
-                    Task { await model.testKey() }
+                    Task {
+                        if await model.saveKey() {
+                            core.configuredCommand = stage.config.orchestratorCommand
+                            core.restart()
+                            try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        }
+                        await model.testSavedKey()
+                    }
                 }
                 Spacer()
                 StageButton(title: "关闭", systemImage: "xmark", compact: true) { model.showKey = false }

@@ -42,6 +42,10 @@ public enum OrchestratorCommandResolver {
             .appendingPathComponent("orch.log")
     }
 
+    public static func guiLogFileURL(home: URL) -> URL {
+        logFileURL(home: home).deletingLastPathComponent().appendingPathComponent("gui.log")
+    }
+
     public static func expand(_ path: String, home: URL) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed == "~" {
