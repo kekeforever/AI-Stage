@@ -812,16 +812,6 @@ final class StageController: ObservableObject {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first?.hide()
     }
 
-    func openAccessibilitySettings() {
-        let candidates = [
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility",
-        ]
-        for item in candidates {
-            if let url = URL(string: item), NSWorkspace.shared.open(url) { return }
-        }
-    }
-
     func showStrip() {
         stripVisible = true
         applyFrames(moveManagedWindow: false)

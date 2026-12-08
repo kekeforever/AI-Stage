@@ -27,12 +27,24 @@ struct OrchestratorGuiTarget: Codable, Equatable {
         self.allowSend = allowSend
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case workspace, bundleIdentifier, appPath, allowSend
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         workspace = try container.decodeIfPresent(String.self, forKey: .workspace) ?? ""
         bundleIdentifier = try container.decodeIfPresent(String.self, forKey: .bundleIdentifier) ?? ""
         appPath = try container.decodeIfPresent(String.self, forKey: .appPath) ?? ""
         allowSend = try container.decodeIfPresent(Bool.self, forKey: .allowSend) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(workspace, forKey: .workspace)
+        try container.encode(bundleIdentifier, forKey: .bundleIdentifier)
+        try container.encode(appPath, forKey: .appPath)
+        try container.encode(allowSend, forKey: .allowSend)
     }
 }
 

@@ -108,7 +108,7 @@ enum AxTree {
     }
 
     static func setValue(_ element: AXUIElement, _ text: String) -> Bool {
-        AXUIElementSetAttributeValue(element, "AXValue" as CFString, text as CFTypeRef) == .success
+        AXUIElementSetAttributeValue(element, "AXValue" as CFString, text as CFString) == .success
     }
 
     static func windows(in application: AXUIElement) -> [AXUIElement] {
