@@ -1,0 +1,21 @@
+# 调度服务自己的设置。客户端选择器在 clients.json，不要把密钥写进任何配置文件。
+# DeepSeek 路由密钥来自环境变量 AI_STAGE_DEEPSEEK_API_KEY，或 AI Stage 从钥匙串推过来的本机接口。
+
+server:
+  host: 127.0.0.1
+  port: 8765
+
+gui:
+  bridge_host: 127.0.0.1
+  bridge_port: 8766
+
+defaults:
+  timeout_s: 600
+  quota_cooldown_s: 900
+  explore: true
+
+scoring:
+  cost_weight: 0.15
+  latency_weight: 0.15
+  queue_weight: 0.25
+  cost_sensitive_multiplier: 2.5

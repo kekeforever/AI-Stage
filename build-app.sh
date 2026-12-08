@@ -1,8 +1,12 @@
 #!/bin/bash
-# Build AI Stage.app with Swift Package Manager and ad-hoc sign it.
+# Build AI Stage.app with Swift Package Manager.
+# Signs with the "AI Stage Local" identity when that certificate is in the
+# login keychain. Otherwise signs ad hoc and tells you about
+# ./make-signing-identity.sh.
 # Usage:
 #   ./build-app.sh            # build and copy to /Applications
 #   INSTALL=0 ./build-app.sh  # build only, leave the bundle in build/
+#   SETUP_ORCH=1 ./build-app.sh  # also create orchestrator/.venv (Homebrew python3.12)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -40,11 +44,32 @@ if [[ -f "${ROOT}/packaging/AppIcon.icns" ]]; then
   cp "${ROOT}/packaging/AppIcon.icns" "${APP}/Contents/Resources/AppIcon.icns"
 fi
 
-echo "正在 ad-hoc 签名…"
-codesign --force --deep --sign - "$APP"
+shopt -s nullglob
+for bundle in "${BIN_DIR}"/*.bundle; do
+  cp -R "$bundle" "${APP}/Contents/Resources/"
+done
+
+SIGN_ID=""
+if security find-identity -v -p codesigning 2>/dev/null | grep -F '"AI Stage Local"' >/dev/null; then
+  SIGN_ID="AI Stage Local"
+fi
+
+if [[ -n "$SIGN_ID" ]]; then
+  echo "正在用「${SIGN_ID}」签名…"
+  codesign --force --deep --sign "$SIGN_ID" "$APP"
+else
+  echo "未找到代码签名身份「AI Stage Local」，这次改用 ad-hoc 签名。"
+  echo "ad-hoc 每次重装都会变成新应用，辅助功能授权会丢。"
+  echo "要固定授权，先运行 ./make-signing-identity.sh，再重新 ./build-app.sh。"
+  codesign --force --deep --sign - "$APP"
+fi
 codesign --verify --verbose=2 "$APP"
 
 echo "已生成 ${APP}"
+
+if [[ "${SETUP_ORCH:-0}" == "1" ]]; then
+  "${ROOT}/setup-orchestrator.sh"
+fi
 
 if [[ "${INSTALL:-1}" == "1" ]]; then
   DEST="/Applications/${APP_NAME}.app"

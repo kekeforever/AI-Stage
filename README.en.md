@@ -12,7 +12,7 @@
 
 **AI Stage** is a native macOS workbench that pulls all your local AI clients into one stage. It works with the ChatGPT, Codex, Claude, Gemini, DeepSeek, Cursor, Windsurf, Grok, MiniMax, Doubao, Kimi and Cherry Studio apps already installed on your Mac. A frosted-glass control strip stays on the left edge (or the top) of the screen. You can switch between apps in an immersive single-window mode or compare two side by side. You can also see at a glance which background tasks are running, waiting for review, or finished.
 
-> macOS does not let one process re-parent another app's windows. AI Stage uses the Accessibility API (`AXUIElement` / `AXObserver`), `NSWorkspace` and `CGWindowListCopyWindowInfo` to snap windows, split the screen, auto-hide and sense status. **It never reads the content of your chats.**
+> macOS does not let one process re-parent another app's windows. AI Stage uses the Accessibility API (`AXUIElement` / `AXObserver`), `NSWorkspace` and `CGWindowListCopyWindowInfo` to snap windows, split the screen, auto-hide and sense status. **Status sensing does not read chat text.**
 
 ---
 
@@ -57,11 +57,19 @@ chmod +x build-app.sh
 ./build-app.sh
 ```
 
-The script runs `swift build -c release`, packages `build/AI Stage.app` with the high-resolution rounded icon (`packaging/AppIcon.icns`), signs it ad hoc and installs it to `/Applications/AI Stage.app`. To package without installing:
+The script runs `swift build -c release`, packages `build/AI Stage.app` with the high-resolution rounded icon (`packaging/AppIcon.icns`), signs it and installs it to `/Applications/AI Stage.app`. To package without installing:
 
 ```bash
 INSTALL=0 ./build-app.sh
 ```
+
+If the login keychain already has a code-signing identity named **AI Stage Local**, the build uses it. Otherwise this build is still ad-hoc, and the script tells you to run:
+
+```bash
+./make-signing-identity.sh
+```
+
+That creates a self-signed certificate with openssl, imports it into the login keychain, and trusts it for code signing only. After you switch to that identity, allow AI Stage once in **System Settings → Privacy & Security → Accessibility**. Later rebuilds signed with the same identity stay the same app, so that grant remains. Ad-hoc builds get a new signature every time, and the grant has to be given again.
 
 Run the core unit tests (they use the Swift `Testing` framework and only need the Command Line Tools):
 
@@ -69,7 +77,7 @@ Run the core unit tests (they use the Swift `Testing` framework and only need th
 swift test
 ```
 
-> Every rebuild gets a new ad-hoc signature, and macOS then treats it as a different app. After reinstalling, turn AI Stage off and on again in the Accessibility list, or remove it and add it back.
+> Ad-hoc rebuilds get a new signature, and macOS treats each one as a different app. Use `./make-signing-identity.sh` so later rebuilds keep the Accessibility grant. If you stay on ad-hoc, turn AI Stage off and on again in the Accessibility list after each reinstall, or remove it and add it back.
 
 ---
 
@@ -110,7 +118,9 @@ External scripts or agent hooks can also write `~/Library/Application Support/AI
 
 ## Privacy
 
-AI Stage does not read, upload or store the text of your conversations. Status sensing relies on process information, window metadata, Dock badges and, for some clients, read-only local session or log files used only to tell whether a task is active. The app contains no networking code and sends nothing over the network. Notifications are generated on your Mac.
+Status sensing does not read, upload or store the text of your conversations. It uses process information, window metadata, Dock badges and, for some clients, read-only local session or log files, only to tell whether a task is active. Notifications are generated on your Mac.
+
+The optional orchestrator is separate. It listens on `127.0.0.1` only. GUI sending stays off until you name a workspace; for those jobs AI Stage pastes into that workspace and can read the on-screen reply. See [orchestrator/README.md](orchestrator/README.md).
 
 ---
 
@@ -126,6 +136,22 @@ AI Stage does not read, upload or store the text of your conversations. Status s
 - `packaging/`: `Info.plist` and the high-resolution `AppIcon.icns`
 - `assets/`: the icon preview `app-icon.png`
 - `Tests/AIStageCoreTests`: unit tests for geometry, state transitions, badge de-duplication, notification triggers, session parsing and config migration
+- `orchestrator/`: a separate Python service. It picks a desktop client with DeepSeek or with rules, and AI Stage drives that app through Accessibility.
+
+---
+
+## Multi-agent dispatch
+
+The Tasks item sends one prompt into Antigravity, Codex, DeepSeek or MiniMax by opening a new chat, pasting, and reading the reply back. A git repository is not required. Claude is left out unless you enable it.
+
+The app starts `orch serve` itself when the Tasks panel opens and nothing is already listening on `127.0.0.1:8765`. Create the virtualenv once:
+
+```bash
+./setup-orchestrator.sh
+# or: SETUP_ORCH=1 ./build-app.sh
+```
+
+That script needs Homebrew's Python 3.12. Setup, CLI login and how routing works are in [orchestrator/README.md](orchestrator/README.md).
 
 ---
 

@@ -45,6 +45,7 @@ struct CatalogAndListTests {
         #expect(config.stripAlwaysOnTop)
         #expect(config.notificationsEnabled)
         #expect(!config.notificationSound)
+        #expect(config.orchestratorCommand == nil)
         #expect(config.apps == BuiltinCatalog.apps)
     }
 

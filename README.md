@@ -12,7 +12,7 @@
 
 **AI Stage** 是专为 macOS 打造的原生多模型聚合工作台。把安装在这台 Mac 上的 ChatGPT、Codex、Claude、Gemini、DeepSeek、Cursor、Windsurf、Grok、MiniMax、豆包、Kimi、Cherry Studio 等本地 AI 客户端收拢进同一块屏幕舞台：左侧（或顶部）是常驻毛玻璃控制条，支持**单窗口沉浸切换**与**左右双栏并排对比**，后台任务运行、等待审核与完成状态一目了然。
 
-> macOS 不允许跨进程重父化其他应用的窗口。AI Stage 基于辅助功能（`AXUIElement` / `AXObserver`）、`NSWorkspace` 与 `CGWindowListCopyWindowInfo` 实现原生窗口吸附、双栏分屏、自动隐藏与状态感知，**绝不读取任何聊天正文内容**。
+> macOS 不允许跨进程重父化其他应用的窗口。AI Stage 基于辅助功能（`AXUIElement` / `AXObserver`）、`NSWorkspace` 与 `CGWindowListCopyWindowInfo` 实现原生窗口吸附、双栏分屏、自动隐藏与状态感知。**状态感知不读取聊天正文。**
 
 ---
 
@@ -57,11 +57,19 @@ chmod +x build-app.sh
 ./build-app.sh
 ```
 
-脚本会执行 `swift build -c release`，打包包含高清圆角图标（`packaging/AppIcon.icns`）的 `build/AI Stage.app`，完成 ad-hoc 签名并安装至 `/Applications/AI Stage.app`。仅打包不安装：
+脚本会执行 `swift build -c release`，打包包含高清圆角图标（`packaging/AppIcon.icns`）的 `build/AI Stage.app`，签名后安装到 `/Applications/AI Stage.app`。仅打包不安装：
 
 ```bash
 INSTALL=0 ./build-app.sh
 ```
+
+登录钥匙串里如果已经有名为 **AI Stage Local** 的代码签名身份，打包会用它。没有的话这次仍用 ad-hoc，并提示你可以先运行：
+
+```bash
+./make-signing-identity.sh
+```
+
+它用 openssl 生成一把只用于代码签名的自签证书，导入登录钥匙串，并设成代码签名信任。换成这把身份之后，在「系统设置 → 隐私与安全性 → 辅助功能」里允许一次 AI Stage。以后用同一把身份重新编译、重新安装，系统会把它认成同一个应用，这次授权会留下来。继续用 ad-hoc 的话，每次重装签名都变，需要再允许一次。
 
 运行核心逻辑单元测试（基于 Swift `Testing` 框架，无需完整 Xcode，仅安装 Command Line Tools 即可通过）：
 
@@ -118,6 +126,22 @@ swift test
 - `packaging/`：`Info.plist` 与高清 `AppIcon.icns`
 - `assets/`：高清图标预览 `app-icon.png`
 - `Tests/AIStageCoreTests`：覆盖几何布局、状态流转、角标去重、通知触发、会话解析与配置迁移的单元测试套件
+- `orchestrator/`：独立的 Python 调度核心。它用 DeepSeek 或规则选桌面客户端，AI Stage 再用辅助功能打开新对话、粘贴并读回回复。
+
+---
+
+## 多智能体调度
+
+总览和菜单里的「任务调度」把任务派到 Antigravity、Codex、DeepSeek 或 MiniMax 的桌面应用里。AI Stage 会新开一轮对话、粘贴、发送，再把回复摆回面板。不需要 git 仓库。Claude 默认不参与。
+
+调度核心不打进应用包里。打开「任务调度」时，如果本机 `127.0.0.1:8765` 没有服务，AI Stage 会自己启动 `orchestrator/.venv` 里的 `orch serve`。第一次先建好这个环境：
+
+```bash
+./setup-orchestrator.sh
+# 或：SETUP_ORCH=1 ./build-app.sh
+```
+
+需要 Homebrew 的 Python 3.12（`brew install python@3.12`）。它只监听 `127.0.0.1`。图形发送默认关闭，必须先指定允许的工作区。安装、各 CLI 的登录方式和路由规则见 [orchestrator/README.md](orchestrator/README.md)。
 
 ---
 
