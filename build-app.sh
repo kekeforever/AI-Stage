@@ -41,6 +41,11 @@ if [[ -f "${ROOT}/packaging/AppIcon.icns" ]]; then
   cp "${ROOT}/packaging/AppIcon.icns" "${APP}/Contents/Resources/AppIcon.icns"
 fi
 
+shopt -s nullglob
+for bundle in "${BIN_DIR}"/*.bundle; do
+  cp -R "$bundle" "${APP}/Contents/Resources/"
+done
+
 echo "正在 ad-hoc 签名…"
 codesign --force --deep --sign - "$APP"
 codesign --verify --verbose=2 "$APP"

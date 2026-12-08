@@ -34,8 +34,11 @@ def test_client_profiles_cover_the_desktop_apps():
     assert clients["minimax"].raw["input"]["empty_unreliable"] is True
     assert "新建任务" in clients["minimax"].raw["new_chat"]["buttons"]
     root = Path(__file__).resolve().parents[2]
-    bundled = json.loads((root / "Sources" / "AIStageCore" / "clients.json").read_text(encoding="utf-8"))
-    assert bundled == json.loads((root / "orchestrator" / "config" / "clients.json").read_text(encoding="utf-8"))
+    swift = (root / "Sources" / "AIStageCore" / "BundledClients.swift").read_text(encoding="utf-8")
+    start = swift.index('#"""\n') + len('#"""\n')
+    end = swift.index('\n"""#', start)
+    embedded = json.loads(swift[start:end])
+    assert embedded == json.loads((root / "orchestrator" / "config" / "clients.json").read_text(encoding="utf-8"))
 
 
 def test_deepseek_request_uses_chat_completions():

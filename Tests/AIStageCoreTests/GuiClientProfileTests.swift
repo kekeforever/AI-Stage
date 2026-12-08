@@ -3,7 +3,7 @@ import Testing
 @testable import AIStageCore
 
 @Test func bundledClientProfilesMatchTheDesktopRecon() throws {
-    let clients = GuiClientCatalog.bundled()
+    let clients = GuiClientCatalog.embedded()
     let byID = Dictionary(uniqueKeysWithValues: clients.map { ($0.id, $0) })
     #expect(Set(byID.keys) == ["antigravity", "codex", "deepseek", "minimax", "claude"])
     let antigravity = try #require(byID["antigravity"])
@@ -25,4 +25,18 @@ import Testing
     let claude = try #require(byID["claude"])
     #expect(!claude.enabled)
     #expect(claude.disabledReason.contains("Organization disabled"))
+}
+
+@Test func supportFileOverridesEmbeddedClientsAndABrokenFileFallsBack() throws {
+    let home = FileManager.default.temporaryDirectory
+        .appendingPathComponent("aistage-clients-\(UUID().uuidString)", isDirectory: true)
+    let file = ConfigStore.directoryURL(home: home).appendingPathComponent("clients.json")
+    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let only = """
+    {"clients":[{"id":"only","display_name":"Only","bundle_id":"b","app_path":"/Applications/Only.app","enabled":true,"allow_send":false,"supports_workspace":false,"disabled_reason":"","cost":0.1,"speed":0.2,"supports_vision":false,"skills":{"default":0.5},"new_chat":{"menu":[],"buttons":[],"title_contains":""},"input":{"role":"AXTextArea","description":"Message","value_settable":true,"empty_unreliable":false},"send":{"labels":["Send"],"fallback":"return"},"completion":{"kind":"ax_buttons","path":"","idle_buttons":[],"labels":[],"heading":""}}]}
+    """
+    try only.write(to: file, atomically: true, encoding: .utf8)
+    #expect(GuiClientCatalog.bundled(home: home).map(\.id) == ["only"])
+    try "not json".write(to: file, atomically: true, encoding: .utf8)
+    #expect(GuiClientCatalog.bundled(home: home).contains { $0.id == "antigravity" })
 }

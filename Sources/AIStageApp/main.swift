@@ -1,5 +1,19 @@
 #if os(macOS)
 import AppKit
+import AIStageCore
+
+if CommandLine.arguments.contains("--self-test") {
+    let clients = GuiClientCatalog.bundled()
+    let embedded = GuiClientCatalog.embedded()
+    let config = ConfigStore.load(
+        from: ConfigStore.fileURL(home: FileManager.default.homeDirectoryForCurrentUser)
+    )
+    if clients.isEmpty || embedded.isEmpty || config.config.schemaVersion != StageConfig.currentSchema {
+        FileHandle.standardError.write(Data("启动自检失败：客户端目录或配置没有加载出来。\n".utf8))
+        exit(1)
+    }
+    exit(0)
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let stage = StageController()

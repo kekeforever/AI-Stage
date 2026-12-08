@@ -34,7 +34,7 @@ DeepSeek 返回要交给谁，以及一句中文理由。没有密钥或请求�
 
 ## 客户端
 
-选择器在 `config/clients.json`（菜单、按钮、输入框、完成条件）。改这份文件再重启 `orch`，不用重新编译 AI Stage。应用也会带一份同样的副本，给调度核心没开时的试运行用。
+选择器在 `config/clients.json`（菜单、按钮、输入框、完成条件）。同一份内容编译进 AI Stage，启动时不读资源包。要改本机选择器而不重新编译，把 JSON 放到 `~/Library/Application Support/AIStage/clients.json`。改调度器读的那份后重启 `orch`。
 
 | 客户端 | 应用 | 新对话 |
 | --- | --- | --- |

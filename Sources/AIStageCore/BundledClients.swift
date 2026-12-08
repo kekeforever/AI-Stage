@@ -1,3 +1,7 @@
+// Default desktop-client selectors. Keep this JSON identical to orchestrator/config/clients.json.
+// Do not load it with Bundle.module: that asserts when the resource bundle is missing from the .app.
+enum BundledClients {
+    static let json = #"""
 {
   "clients": [
     {
@@ -209,4 +213,6 @@
       }
     }
   ]
+}
+"""#
 }

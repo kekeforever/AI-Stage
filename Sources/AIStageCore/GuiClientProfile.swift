@@ -137,12 +137,20 @@ public enum GuiClientCatalog {
         return try decoder.decode(GuiClientFile.self, from: data).clients
     }
 
-    public static func bundled() -> [GuiClientProfile] {
-        guard let url = Bundle.module.url(forResource: "clients", withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let clients = try? load(from: data)
-        else { return [] }
-        return clients
+    /// Compiled-in selectors. This never touches `Bundle.module`.
+    public static func embedded() -> [GuiClientProfile] {
+        (try? load(from: Data(BundledClients.json.utf8))) ?? []
+    }
+
+    /// `~/Library/Application Support/AIStage/clients.json` when it parses, otherwise the embedded list.
+    public static func bundled(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [GuiClientProfile] {
+        let override = ConfigStore.directoryURL(home: home).appendingPathComponent("clients.json")
+        if let data = try? Data(contentsOf: override),
+           let clients = try? load(from: data),
+           !clients.isEmpty {
+            return clients
+        }
+        return embedded()
     }
 
     public static func named(_ id: String) -> GuiClientProfile? {
