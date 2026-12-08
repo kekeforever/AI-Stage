@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import AIStageCore
 
 struct AxMatch {
     var role: String

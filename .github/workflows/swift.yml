@@ -1,24 +1,12 @@
 name: swift
 
+# Every push and pull request. A path filter skipped nothing on 7bc0fbb
+# (Sources/** matched), but the macOS runner sat in the queue while the
+# compile error was only visible on the pull_request job. Running on every
+# push keeps that check from being optional.
 on:
   push:
-    paths:
-      - "Sources/**"
-      - "Tests/**"
-      - "Package.swift"
-      - "Package.resolved"
-      - "build-app.sh"
-      - "packaging/**"
-      - ".github/workflows/swift.yml"
   pull_request:
-    paths:
-      - "Sources/**"
-      - "Tests/**"
-      - "Package.swift"
-      - "Package.resolved"
-      - "build-app.sh"
-      - "packaging/**"
-      - ".github/workflows/swift.yml"
 
 jobs:
   macos:

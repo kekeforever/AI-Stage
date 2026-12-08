@@ -57,11 +57,19 @@ chmod +x build-app.sh
 ./build-app.sh
 ```
 
-脚本会执行 `swift build -c release`，打包包含高清圆角图标（`packaging/AppIcon.icns`）的 `build/AI Stage.app`，完成 ad-hoc 签名并安装至 `/Applications/AI Stage.app`。仅打包不安装：
+脚本会执行 `swift build -c release`，打包包含高清圆角图标（`packaging/AppIcon.icns`）的 `build/AI Stage.app`，签名后安装到 `/Applications/AI Stage.app`。仅打包不安装：
 
 ```bash
 INSTALL=0 ./build-app.sh
 ```
+
+登录钥匙串里如果已经有名为 **AI Stage Local** 的代码签名身份，打包会用它。没有的话这次仍用 ad-hoc，并提示你可以先运行：
+
+```bash
+./make-signing-identity.sh
+```
+
+它用 openssl 生成一把只用于代码签名的自签证书，导入登录钥匙串，并设成代码签名信任。换成这把身份之后，在「系统设置 → 隐私与安全性 → 辅助功能」里允许一次 AI Stage。以后用同一把身份重新编译、重新安装，系统会把它认成同一个应用，这次授权会留下来。继续用 ad-hoc 的话，每次重装签名都变，需要再允许一次。
 
 运行核心逻辑单元测试（基于 Swift `Testing` 框架，无需完整 Xcode，仅安装 Command Line Tools 即可通过）：
 

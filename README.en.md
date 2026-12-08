@@ -57,11 +57,19 @@ chmod +x build-app.sh
 ./build-app.sh
 ```
 
-The script runs `swift build -c release`, packages `build/AI Stage.app` with the high-resolution rounded icon (`packaging/AppIcon.icns`), signs it ad hoc and installs it to `/Applications/AI Stage.app`. To package without installing:
+The script runs `swift build -c release`, packages `build/AI Stage.app` with the high-resolution rounded icon (`packaging/AppIcon.icns`), signs it and installs it to `/Applications/AI Stage.app`. To package without installing:
 
 ```bash
 INSTALL=0 ./build-app.sh
 ```
+
+If the login keychain already has a code-signing identity named **AI Stage Local**, the build uses it. Otherwise this build is still ad-hoc, and the script tells you to run:
+
+```bash
+./make-signing-identity.sh
+```
+
+That creates a self-signed certificate with openssl, imports it into the login keychain, and trusts it for code signing only. After you switch to that identity, allow AI Stage once in **System Settings → Privacy & Security → Accessibility**. Later rebuilds signed with the same identity stay the same app, so that grant remains. Ad-hoc builds get a new signature every time, and the grant has to be given again.
 
 Run the core unit tests (they use the Swift `Testing` framework and only need the Command Line Tools):
 
@@ -69,7 +77,7 @@ Run the core unit tests (they use the Swift `Testing` framework and only need th
 swift test
 ```
 
-> Every rebuild gets a new ad-hoc signature, and macOS then treats it as a different app. After reinstalling, turn AI Stage off and on again in the Accessibility list, or remove it and add it back.
+> Ad-hoc rebuilds get a new signature, and macOS treats each one as a different app. Use `./make-signing-identity.sh` so later rebuilds keep the Accessibility grant. If you stay on ad-hoc, turn AI Stage off and on again in the Accessibility list after each reinstall, or remove it and add it back.
 
 ---
 
