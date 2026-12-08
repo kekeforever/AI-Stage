@@ -552,13 +552,11 @@ class Orchestrator:
 
 
 def _run_is_adoptable(role: str, status: str, files: int) -> bool:
-    """Keep a worktree only when the user might still adopt that diff."""
+    """Keep a worktree only when there is a diff the user might adopt."""
 
-    if role not in _ADOPTABLE_ROLES or status == "cancelled":
+    if role not in _ADOPTABLE_ROLES or status == "cancelled" or files <= 0:
         return False
-    if status == "ok":
-        return True
-    return status in {"failed", "timeout"} and files > 0
+    return status in {"ok", "failed", "timeout"}
 
 
 def _has_diff(run: dict) -> bool:

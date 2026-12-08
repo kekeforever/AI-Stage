@@ -991,6 +991,8 @@ def test_failed_tests_and_empty_diff_fail_single_and_race(tmp_path):
     assert raced["status"] == "failed"
     assert raced["error"] == "测试没有通过，也没有产生代码改动"
     assert all(run["diff_stats"]["files"] == 0 for run in raced["runs"])
+    assert all(run["adoptable"] is False for run in raced["runs"])
+    assert kept_view["runs"][0]["adoptable"] is True
 
 
 def test_gc_keeps_unknown_worktrees_and_dry_run_is_the_default(tmp_path):
@@ -1070,3 +1072,43 @@ def test_mock_script_loads_from_config(tmp_path):
     mock = next(worker for worker in workers if worker.name == "mock-a")
     assert mock.health().ok
     assert mock.profile.display_name == "演示甲"
+
+
+def test_ok_run_without_a_diff_is_not_adoptable(tmp_path):
+    from orch.runner import Orchestrator, _run_is_adoptable
+
+    assert _run_is_adoptable("single", "ok", 0) is False
+    assert _run_is_adoptable("single", "ok", 1) is True
+    assert _run_is_adoptable("code", "failed", 2) is True
+    assert _run_is_adoptable("plan", "ok", 3) is False
+    assert _run_is_adoptable("single", "cancelled", 4) is False
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    worker = FakeWorker("codex", summary="没有改动")
+    profile = AgentProfile("codex", "Codex", "cli", "cli", 0.2, 0.9, False, {"default": 0.9})
+    config = _config(tmp_path, [profile])
+    orchestrator = Orchestrator(config, Store(config.support_dir / "history.sqlite"), [worker])
+    view = orchestrator.submit(Task(prompt="看看就好", repo=str(repo), strategy="single"), background=False)
+    assert view["status"] == "finished"
+    run = view["runs"][0]
+    assert run["status"] == "ok"
+    assert run["diff_stats"]["files"] == 0
+    assert run["adoptable"] is False
+    assert run["worktree"]
+    assert not Path(run["worktree"]).exists()
+
+
+def test_serve_token_comes_from_the_environment(tmp_path, monkeypatch):
+    from orch.server import ensure_token
+
+    path = tmp_path / "support" / "orchestrator.token"
+    path.parent.mkdir(parents=True)
+    path.write_text("old-token\n", encoding="utf-8")
+    monkeypatch.setenv("AI_STAGE_ORCH_TOKEN", "shared-token")
+    assert ensure_token(path) == "shared-token"
+    assert path.read_text(encoding="utf-8").strip() == "shared-token"
+    assert path.stat().st_mode & 0o777 == 0o600
+    monkeypatch.delenv("AI_STAGE_ORCH_TOKEN")
+    path.write_text("kept\n", encoding="utf-8")
+    assert ensure_token(path) == "kept"

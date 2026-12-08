@@ -126,15 +126,14 @@ swift test
 
 总览和菜单里的「任务调度」可以把一个编程任务派给 Codex、Antigravity、Claude Code、DeepSeek 或 MiniMax。每个人在自己的 git worktree 里改代码，面板并排比较 diff 和测试，再由你采纳。
 
-调度核心单独跑，不打进应用包里：
+调度核心不打进应用包里。打开「任务调度」时，如果本机 `127.0.0.1:8765` 没有服务，AI Stage 会自己启动 `orchestrator/.venv` 里的 `orch serve`。第一次先建好这个环境：
 
 ```bash
-cd orchestrator
-python3 -m pip install -e .
-python3 -m orch serve
+./setup-orchestrator.sh
+# 或：SETUP_ORCH=1 ./build-app.sh
 ```
 
-它只监听 `127.0.0.1`。图形发送默认关闭，必须先指定允许的工作区。安装、各 CLI 的登录方式和路由规则见 [orchestrator/README.md](orchestrator/README.md)。
+需要 Homebrew 的 Python 3.12（`brew install python@3.12`）。它只监听 `127.0.0.1`。图形发送默认关闭，必须先指定允许的工作区。安装、各 CLI 的登录方式和路由规则见 [orchestrator/README.md](orchestrator/README.md)。
 
 ---
 

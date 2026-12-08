@@ -136,13 +136,14 @@ The optional orchestrator is separate. It listens on `127.0.0.1` only. GUI sendi
 
 The Tasks item in the menu and overview can send one coding task to Codex, Antigravity, Claude Code, DeepSeek or MiniMax. Each agent works in its own git worktree. The panel compares the diffs and tests, and you choose what to adopt.
 
+The app starts `orch serve` itself when the Tasks panel opens and nothing is already listening on `127.0.0.1:8765`. Create the virtualenv once:
+
 ```bash
-cd orchestrator
-python3 -m pip install -e .
-python3 -m orch serve
+./setup-orchestrator.sh
+# or: SETUP_ORCH=1 ./build-app.sh
 ```
 
-Setup, CLI login and how routing works are in [orchestrator/README.md](orchestrator/README.md).
+That script needs Homebrew's Python 3.12. Setup, CLI login and how routing works are in [orchestrator/README.md](orchestrator/README.md).
 
 ---
 

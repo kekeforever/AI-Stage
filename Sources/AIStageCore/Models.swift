@@ -108,6 +108,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
     public var stripAlwaysOnTop: Bool
     public var notificationsEnabled: Bool
     public var notificationSound: Bool
+    /// Absolute or `~` path to the `orch` executable. Nil uses the default venv, then PATH.
+    public var orchestratorCommand: String?
 
     public init(
         schemaVersion: Int = StageConfig.currentSchema,
@@ -119,7 +121,8 @@ public struct StageConfig: Codable, Equatable, Sendable {
         parkInsteadOfHide: Bool,
         stripAlwaysOnTop: Bool = true,
         notificationsEnabled: Bool = true,
-        notificationSound: Bool = false
+        notificationSound: Bool = false,
+        orchestratorCommand: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.apps = apps
@@ -131,6 +134,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         self.stripAlwaysOnTop = stripAlwaysOnTop
         self.notificationsEnabled = notificationsEnabled
         self.notificationSound = notificationSound
+        self.orchestratorCommand = orchestratorCommand
     }
 
     public static let factoryWorkspace = Rect(x: 180, y: 90, width: 1120, height: 760)
@@ -161,6 +165,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         case stripAlwaysOnTop
         case notificationsEnabled
         case notificationSound
+        case orchestratorCommand
     }
 
     public init(from decoder: Decoder) throws {
@@ -176,6 +181,9 @@ public struct StageConfig: Codable, Equatable, Sendable {
         stripAlwaysOnTop = try container.decodeIfPresent(Bool.self, forKey: .stripAlwaysOnTop) ?? true
         notificationsEnabled = try container.decodeIfPresent(Bool.self, forKey: .notificationsEnabled) ?? true
         notificationSound = try container.decodeIfPresent(Bool.self, forKey: .notificationSound) ?? false
+        let command = try container.decodeIfPresent(String.self, forKey: .orchestratorCommand)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        orchestratorCommand = (command?.isEmpty == false) ? command : nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -190,6 +198,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
         try container.encode(stripAlwaysOnTop, forKey: .stripAlwaysOnTop)
         try container.encode(notificationsEnabled, forKey: .notificationsEnabled)
         try container.encode(notificationSound, forKey: .notificationSound)
+        try container.encodeIfPresent(orchestratorCommand, forKey: .orchestratorCommand)
     }
 }
 

@@ -3,6 +3,7 @@
 # Usage:
 #   ./build-app.sh            # build and copy to /Applications
 #   INSTALL=0 ./build-app.sh  # build only, leave the bundle in build/
+#   SETUP_ORCH=1 ./build-app.sh  # also create orchestrator/.venv (Homebrew python3.12)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -45,6 +46,10 @@ codesign --force --deep --sign - "$APP"
 codesign --verify --verbose=2 "$APP"
 
 echo "已生成 ${APP}"
+
+if [[ "${SETUP_ORCH:-0}" == "1" ]]; then
+  "${ROOT}/setup-orchestrator.sh"
+fi
 
 if [[ "${INSTALL:-1}" == "1" ]]; then
   DEST="/Applications/${APP_NAME}.app"

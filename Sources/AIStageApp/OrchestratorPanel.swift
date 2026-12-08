@@ -387,6 +387,7 @@ final class OrchestratorModel: ObservableObject {
 struct OrchestratorPanel: View {
     @ObservedObject var stage: StageController
     @ObservedObject var model: OrchestratorModel
+    @ObservedObject var core: OrchestratorSupervisor
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -395,7 +396,7 @@ struct OrchestratorPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     header
-                    if !model.connected { offlineBanner }
+                    coreStatus
                     if !model.banner.isEmpty { note(model.banner, tint: .orange) }
                     form
                     guiCard
@@ -410,6 +411,8 @@ struct OrchestratorPanel: View {
             }
         }
         .onAppear {
+            core.configuredCommand = stage.config.orchestratorCommand
+            core.startIfNeeded()
             Task { await model.refresh() }
         }
         .onDisappear { model.stop() }
@@ -421,7 +424,7 @@ struct OrchestratorPanel: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("任务调度")
                     .font(.system(size: 22, weight: .bold, design: .rounded))
-                Text(model.connected ? "调度核心已连接" : "调度核心未连接")
+                Text(coreSubtitle)
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
@@ -430,8 +433,42 @@ struct OrchestratorPanel: View {
         }
     }
 
-    private var offlineBanner: some View {
-        note("在仓库的 orchestrator 目录运行 .venv/bin/orch serve，面板会连到 127.0.0.1。", tint: .orange)
+    private var coreSubtitle: String {
+        let phase = core.phase.localizedTitle
+        return model.connected ? "调度核心已连接 · \(phase)" : "调度核心 · \(phase)"
+    }
+
+    private var coreStatus: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("调度核心")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(core.phase.localizedTitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(core.phase == .running ? Color(red: 0.12, green: 0.62, blue: 0.38) : .orange)
+                Spacer()
+                StageButton(title: "重启调度核心", systemImage: "arrow.clockwise", compact: true) {
+                    core.configuredCommand = stage.config.orchestratorCommand
+                    core.restart()
+                    Task { await model.refresh() }
+                }
+            }
+            Text("日志 \(core.logPath.isEmpty ? "~/Library/Logs/AIStage/orch.log" : core.logPath)")
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            if core.phase == .missing {
+                Text("未找到 orch。在仓库根目录运行 ./setup-orchestrator.sh，它会用 Homebrew 的 python3.12 创建 orchestrator/.venv 并安装。也可以编译时执行 SETUP_ORCH=1 ./build-app.sh。可执行文件在别的位置时，在 ~/Library/Application Support/AIStage/config.json 里加上 orchestratorCommand，指向 orch。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if core.phase == .starting && !model.connected {
+                Text("正在启动调度核心。若它马上退出，会按退避重试，输出写在上面的日志里。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     private var form: some View {
@@ -732,7 +769,7 @@ final class TasksWindowController: NSObject {
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 720, height: 520)
         window.level = stage.config.stripAlwaysOnTop ? .floating : .normal
-        window.contentView = NSHostingView(rootView: OrchestratorPanel(stage: stage, model: model))
+        window.contentView = NSHostingView(rootView: OrchestratorPanel(stage: stage, model: model, core: stage.orchestratorCore))
     }
 
     func setFloating(_ floating: Bool) {

@@ -64,6 +64,17 @@ final class StageController: ObservableObject {
     private var settingsWindow: SettingsWindowController?
     private var tasksWindow: TasksWindowController?
     private let guiJobs = GuiJobServer()
+    private var orchestratorCoreStorage: OrchestratorSupervisor?
+
+    /// Created on the main thread the first time the app launches or opens 任务调度.
+    var orchestratorCore: OrchestratorSupervisor {
+        if let orchestratorCoreStorage {
+            return orchestratorCoreStorage
+        }
+        let created = MainActor.assumeIsolated { OrchestratorSupervisor() }
+        orchestratorCoreStorage = created
+        return created
+    }
     private var statusItem: StatusItemController?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var pollTimer: Timer?
@@ -156,6 +167,10 @@ final class StageController: ObservableObject {
         buildInterface()
         guiJobs.stage = self
         guiJobs.start()
+        MainActor.assumeIsolated {
+            orchestratorCore.configuredCommand = config.orchestratorCommand
+            orchestratorCore.startIfNeeded()
+        }
         stripWindow?.setFloating(config.stripAlwaysOnTop)
         overviewWindow?.setFloating(config.stripAlwaysOnTop)
         tasksWindow?.setFloating(config.stripAlwaysOnTop)
@@ -177,6 +192,7 @@ final class StageController: ObservableObject {
     }
 
     func shutdown() {
+        MainActor.assumeIsolated { orchestratorCore.stop() }
         guiJobs.stop()
         pollTimer?.invalidate()
         trustTimer?.invalidate()
@@ -735,6 +751,10 @@ final class StageController: ObservableObject {
 
     func openTasks() {
         NSApp.activate()
+        MainActor.assumeIsolated {
+            orchestratorCore.configuredCommand = config.orchestratorCommand
+            orchestratorCore.startIfNeeded()
+        }
         tasksWindow?.show()
     }
 

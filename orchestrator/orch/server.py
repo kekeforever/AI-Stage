@@ -181,6 +181,12 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
 
 
 def ensure_token(path: Path) -> str:
+    from_env = os.environ.get("AI_STAGE_ORCH_TOKEN", "").strip()
+    if from_env:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(from_env + "\n", encoding="utf-8")
+        os.chmod(path, 0o600)
+        return from_env
     if path.is_file():
         existing = path.read_text(encoding="utf-8").strip()
         if existing:

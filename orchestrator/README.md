@@ -19,6 +19,14 @@ cd orchestrator
 .venv/bin/orch --help
 ```
 
+仓库根目录也可以直接：
+
+```bash
+./setup-orchestrator.sh
+```
+
+它用 Homebrew 的 `python3.12` 在 `orchestrator/.venv` 里装好 `orch`。编译应用时加上 `SETUP_ORCH=1 ./build-app.sh` 会做同一件事。AI Stage 默认找 `~/Applications/AI-Stage-github/orchestrator/.venv/bin/orch`，找不到再找 PATH 里的 `orch`。要换位置，在 `~/Library/Application Support/AIStage/config.json` 里写 `orchestratorCommand`。
+
 （`.venv/` 已经在 `.gitignore` 里。）
 
 可执行文件是 `orch`。没装到 PATH 里时也可以：
@@ -111,7 +119,7 @@ orch adopt TASK_ID RUN_ID
 
 diff 和测试都是调度器自己在 worktree 里取的，不听智能体自述。每个运行的分支是 `orch/<任务>/<智能体>`，目录在 `<仓库>/.orchestrator/wt/`。调度器会把 `.orchestrator/` 写进这个仓库的 `.git/info/exclude`，不改你的 `.gitignore`。
 
-失败且没有改动、超时且没有改动、以及取消的运行，隔离目录和分支会马上删掉。有 diff、还可能被采纳的会留下。采纳成功之后，这个任务剩下的隔离目录也会清掉。`orch gc` 只处理当前这份历史里已经确认可以丢弃的记录，而且默认只预览，加 `--yes` 才删除。历史里没有的目录一律保留。
+没有文件改动的运行（包括进程成功、失败、超时）以及取消的运行，都不会标成可采纳，隔离目录和分支会马上删掉，面板上也不出现「采纳」。有 diff、还可能被采纳的会留下。采纳成功之后，这个任务剩下的隔离目录也会清掉。`orch gc` 只处理当前这份历史里已经确认可以丢弃的记录，而且默认只预览，加 `--yes` 才删除。历史里没有的目录一律保留。
 
 流水线按三项技能派人：`plan` 写方案，任务类型对应的技能写代码，`review` 做审查。只有两个人时也会跑完这三步，审查复用更适合审查的那一个（常常就是写方案的人）。测试跑了但全没过、而且没有任何代码改动时，任务记为失败，而不是完成。
 
@@ -198,7 +206,15 @@ AI Stage 在 `127.0.0.1:8766` 收图形任务，一次只做一个。流程是�
 
 ## 和 AI Stage 面板
 
-菜单或总览里的「任务调度」会连到 `orch serve`。面板上可以提交任务和仓库、看路由理由、看每个人的进度、并排比较 diff 行数和测试是否通过，再点「采纳」。采纳会合并对应分支，并给这个智能体记一次成功。
+打开 AI Stage，或打开「任务调度」，如果 `127.0.0.1:8765` 没有在应答，应用会自己拉起 `orch serve`。已经有一个在跑就不会再起第二个。这个子进程崩溃后会按 1、2、4、8、16、30 秒退避重启。应用退出时只结束自己拉起的那个进程。标准输出和错误写到 `~/Library/Logs/AIStage/orch.log`。面板上能看到「启动中 / 运行中 / 未找到 orch」，以及「重启调度核心」。
+
+也可以自己开着服务，面板会直接连上去：
+
+```bash
+orch serve
+```
+
+面板上可以提交任务和仓库、看路由理由、看每个人的进度、并排比较 diff 行数和测试是否通过，再点「采纳」。采纳会合并对应分支，并给这个智能体记一次成功。没有 diff 的运行没有「采纳」。
 
 面板用轮询拉状态。服务本身同时提供 SSE：`GET /tasks/<id>/events`，请求头 `X-Orch-Token` 的值在支持目录的 `orchestrator.token` 里。除了 `GET /health`，其他接口都要这个头。
 
