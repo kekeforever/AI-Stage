@@ -3,130 +3,339 @@ import AppKit
 import Foundation
 import AIStageCore
 
-struct GuiAgentSpec {
-    var id: String
-    var displayName: String
-    var bundleIdentifier: String
-    var appPath: String
-    var inputRole: String
-    var inputLabel: String
-    var sendLabels: [String]
-    /// False keeps the adapter able to locate its input without sending a task.
-    var canSend: Bool
-
-    static let antigravity = GuiAgentSpec(
-        id: "antigravity",
-        displayName: "Antigravity",
-        bundleIdentifier: "com.google.GeminiMacOS",
-        appPath: "/Applications/Gemini.app",
-        inputRole: "AXComboBox",
-        inputLabel: "Message input",
-        sendLabels: ["Send", "发送"],
-        canSend: true
-    )
-
-    static let minimax = GuiAgentSpec(
-        id: "minimax",
-        displayName: "MiniMax Code",
-        bundleIdentifier: "com.minimax.agent.cn",
-        appPath: "/Applications/MiniMax Code.app",
-        inputRole: "AXTextArea",
-        inputLabel: "输入消息",
-        sendLabels: ["发送消息", "发送"],
-        canSend: false
-    )
-
-    static func named(_ name: String) -> GuiAgentSpec? {
-        switch name {
-        case antigravity.id: return antigravity
-        case minimax.id: return minimax
-        default: return nil
-        }
-    }
-}
-
 struct GuiSendOutcome {
     var found: Bool
     var sent: Bool
     var role: String
     var title: String
     var detail: String
+    var wasHidden: Bool
 }
 
 enum GuiDriver {
-    /// Shows the app, waits for the accessibility tree, and either locates the input or pastes and sends.
-    static func perform(
-        spec: GuiAgentSpec,
+    /// Unhide, open a new chat, paste, and send. The caller restores visibility after the reply is read.
+    static func openAndSend(
+        profile: GuiClientProfile,
         prompt: String,
+        project: String,
         dryRun: Bool,
         stage: StageController?,
         cancelled: @escaping () -> Bool
     ) -> GuiSendOutcome {
-        let bundle = spec.bundleIdentifier
-        let appPath = spec.appPath
-        defer {
-            DispatchQueue.main.sync {
-                stage?.releaseGuiApp(bundleIdentifier: bundle)
-            }
-        }
-        guard show(bundle: bundle, appPath: appPath, stage: stage) else {
-            return GuiSendOutcome(found: false, sent: false, role: "", title: "", detail: "没有打开 \(spec.displayName)")
+        let bundle = profile.bundleId
+        let wasHidden = DispatchQueue.main.sync { stage?.guiWasHidden(bundleIdentifier: bundle) ?? true }
+        guard show(bundle: bundle, appPath: profile.appPath, stage: stage) else {
+            return GuiSendOutcome(found: false, sent: false, role: "", title: "", detail: "没有打开 \(profile.displayName)", wasHidden: wasHidden)
         }
         guard wait(seconds: 3, cancelled: cancelled) else {
-            return GuiSendOutcome(found: false, sent: false, role: "", title: "", detail: "已取消")
+            restore(bundle: bundle, wasHidden: wasHidden, stage: stage)
+            return GuiSendOutcome(found: false, sent: false, role: "", title: "", detail: "已取消", wasHidden: wasHidden)
         }
-        let located = DispatchQueue.main.sync { () -> (pid: pid_t?, match: AxMatch?) in
-            let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first
-            guard let running else { return (nil, nil) }
+        let opened = DispatchQueue.main.sync { () -> (pid: pid_t?, ok: Bool, detail: String) in
+            guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first else {
+                return (nil, false, "应用没有留在前台")
+            }
             let application = AxTree.application(pid: running.processIdentifier)
-            return (running.processIdentifier, AxTree.find(in: application, role: spec.inputRole, label: spec.inputLabel))
+            let fresh = openNewChat(application, profile: profile, project: project)
+            return (running.processIdentifier, fresh, fresh ? "已打开新对话" : "没能打开新对话，已停止，没有粘贴")
         }
-        guard let match = located.match else {
+        guard opened.ok, let pid = opened.pid else {
+            restore(bundle: bundle, wasHidden: wasHidden, stage: stage)
+            return GuiSendOutcome(found: false, sent: false, role: "", title: "", detail: opened.detail, wasHidden: wasHidden)
+        }
+        guard wait(seconds: 0.8, cancelled: cancelled) else {
+            restore(bundle: bundle, wasHidden: wasHidden, stage: stage)
+            return GuiSendOutcome(found: false, sent: false, role: "", title: "", detail: "已取消", wasHidden: wasHidden)
+        }
+        let verified = DispatchQueue.main.sync { () -> Bool in
+            let application = AxTree.application(pid: pid)
+            return verifyNewChat(application, profile: profile)
+        }
+        guard verified else {
+            restore(bundle: bundle, wasHidden: wasHidden, stage: stage)
+            return GuiSendOutcome(found: false, sent: false, role: "", title: "", detail: "新对话没有确认成功，已停止，没有粘贴", wasHidden: wasHidden)
+        }
+        let located = DispatchQueue.main.sync { () -> AxMatch? in
+            let application = AxTree.application(pid: pid)
+            if let mode = profile.mode {
+                selectMode(application, mode)
+            }
+            return AxTree.find(in: application, role: profile.input.role, label: profile.input.description)
+        }
+        guard let match = located else {
+            restore(bundle: bundle, wasHidden: wasHidden, stage: stage)
             return GuiSendOutcome(
                 found: false,
                 sent: false,
-                role: spec.inputRole,
-                title: spec.inputLabel,
-                detail: "没找到输入框 \(spec.inputRole)「\(spec.inputLabel)」。应用被隐藏时辅助功能树是空的，需要先显示它。"
+                role: profile.input.role,
+                title: profile.input.description,
+                detail: "没找到输入框 \(profile.input.role)「\(profile.input.description)」",
+                wasHidden: wasHidden
             )
         }
         if dryRun {
+            restore(bundle: bundle, wasHidden: wasHidden, stage: stage)
             return GuiSendOutcome(
                 found: true,
                 sent: false,
                 role: match.role,
                 title: match.title,
-                detail: "试运行：已找到 \(match.role)「\(match.title)」，没有发送"
+                detail: "试运行：已找到 \(match.role)「\(match.title)」，没有发送",
+                wasHidden: wasHidden
             )
         }
-        if !spec.canSend {
-            return GuiSendOutcome(
-                found: true,
-                sent: false,
-                role: match.role,
-                title: match.title,
-                detail: "已找到 \(match.role)「\(match.title)」。\(spec.displayName) 的发送留到下一版"
-            )
-        }
-        let pasted = paste(prompt, into: match.element, stage: stage, bundle: bundle)
+        let pasted = paste(prompt, into: match.element, profile: profile, stage: stage, bundle: bundle, pid: pid)
         guard pasted else {
-            return GuiSendOutcome(found: true, sent: false, role: match.role, title: match.title, detail: "粘贴后输入框里没有任务文字，已停止，没有发送")
+            restore(bundle: bundle, wasHidden: wasHidden, stage: stage)
+            return GuiSendOutcome(found: true, sent: false, role: match.role, title: match.title, detail: "粘贴后输入框里没有任务文字，已停止，没有发送", wasHidden: wasHidden)
         }
-        let pressed = DispatchQueue.main.sync { () -> Bool in
-            guard let pid = located.pid else { return false }
-            let application = AxTree.application(pid: pid)
-            if let button = AxTree.findButton(in: application, labels: spec.sendLabels), button.enabled {
+        let pressed = waitForSend(pid: pid, profile: profile, input: match.element, cancelled: cancelled)
+        guard pressed else {
+            restore(bundle: bundle, wasHidden: wasHidden, stage: stage)
+            return GuiSendOutcome(found: true, sent: false, role: match.role, title: match.title, detail: "没能按下发送", wasHidden: wasHidden)
+        }
+        return GuiSendOutcome(found: true, sent: true, role: match.role, title: match.title, detail: "已发送", wasHidden: wasHidden)
+    }
+
+    static func waitForCompletion(
+        profile: GuiClientProfile,
+        project: String,
+        wasHidden: Bool,
+        timeout: TimeInterval,
+        stage: StageController?,
+        cancelled: @escaping () -> Bool,
+        withFocus: @escaping (@escaping () -> Bool) -> Bool
+    ) -> (finished: Bool, detail: String) {
+        switch profile.completion.kind {
+        case "ax_buttons":
+            return waitForButtons(profile: profile, wasHidden: wasHidden, timeout: timeout, stage: stage, cancelled: cancelled, withFocus: withFocus)
+        case "lock_gone":
+            return waitForLock(profile: profile, timeout: timeout, cancelled: cancelled)
+        case "minimax_sqlite":
+            return waitForSQLiteStatus(profile: profile, timeout: timeout, cancelled: cancelled)
+        default:
+            return waitUntilIdle(home: homeDirectory(), workspace: project, timeout: timeout, cancelled: cancelled)
+        }
+    }
+
+    static func readReply(profile: GuiClientProfile, stage: StageController?) -> String {
+        DispatchQueue.main.sync {
+            _ = stage?.revealGuiApp(bundleIdentifier: profile.bundleId)
+            guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleId).first else {
+                return ""
+            }
+            let application = AxTree.application(pid: running.processIdentifier)
+            if !profile.completion.heading.isEmpty,
+               let heading = AxTree.find(in: application, role: "AXHeading", label: profile.completion.heading) {
+                let tail = AxTree.tailText(in: application, excluding: profile.input.description)
+                if !tail.isEmpty { return tail }
+                return heading.title
+            }
+            return AxTree.tailText(in: application, excluding: profile.input.description)
+        }
+    }
+
+    static func restore(bundle: String, wasHidden: Bool, stage: StageController?) {
+        DispatchQueue.main.sync {
+            stage?.restoreGuiApp(bundleIdentifier: bundle, wasHidden: wasHidden)
+        }
+    }
+
+    private static func openNewChat(_ application: AXUIElement, profile: GuiClientProfile, project: String) -> Bool {
+        if !project.isEmpty && profile.supportsWorkspace {
+            let projectButtons = profile.newChat.buttons.filter {
+                $0.localizedCaseInsensitiveContains("project") || $0.contains("项目")
+            }
+            if let button = AxTree.findButton(in: application, labels: projectButtons) {
                 AxTree.press(button.element)
                 return true
             }
-            AxTree.focus(match.element)
-            Keystroke.post(Keystroke.returnKey)
+        }
+        if profile.newChat.menu.count >= 2, pressMenu(application, path: profile.newChat.menu) {
             return true
         }
-        guard pressed else {
-            return GuiSendOutcome(found: true, sent: false, role: match.role, title: match.title, detail: "没能按下发送")
+        if let button = AxTree.findButton(in: application, labels: profile.newChat.buttons) {
+            AxTree.press(button.element)
+            return true
         }
-        return GuiSendOutcome(found: true, sent: true, role: match.role, title: match.title, detail: "已发送")
+        return false
+    }
+
+    private static func pressMenu(_ application: AXUIElement, path: [String]) -> Bool {
+        guard let menuBar = AxTree.find(in: application, role: "AXMenuBar", label: "") else { return false }
+        guard let top = AxTree.find(in: menuBar.element, role: "AXMenuBarItem", label: path[0]) else { return false }
+        AxTree.press(top.element)
+        Thread.sleep(forTimeInterval: 0.2)
+        let refreshed = AxTree.application(pid: pidOf(application) ?? 0)
+        let root = pidOf(application) == nil ? application : refreshed
+        guard let item = AxTree.find(in: root, role: "AXMenuItem", label: path[1]) else { return false }
+        AxTree.press(item.element)
+        return true
+    }
+
+    private static func pidOf(_ application: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(application, &pid) == .success else { return nil }
+        return pid
+    }
+
+    private static func verifyNewChat(_ application: AXUIElement, profile: GuiClientProfile) -> Bool {
+        let needle = profile.newChat.titleContains.trimmingCharacters(in: .whitespacesAndNewlines)
+        if needle.isEmpty { return true }
+        let title = AxTree.windowTitle(in: application)
+        return title.localizedCaseInsensitiveContains(needle)
+    }
+
+    private static func selectMode(_ application: AXUIElement, _ mode: GuiModeSpec) {
+        guard let popup = AxTree.find(in: application, role: "AXPopUpButton", label: mode.popupDescription) else { return }
+        AxTree.press(popup.element)
+        Thread.sleep(forTimeInterval: 0.25)
+        if let option = AxTree.find(in: application, role: "AXMenuItem", label: mode.option) {
+            AxTree.press(option.element)
+        }
+    }
+
+    private static func paste(
+        _ text: String,
+        into element: AXUIElement,
+        profile: GuiClientProfile,
+        stage: StageController?,
+        bundle: String,
+        pid: pid_t
+    ) -> Bool {
+        let backup: [NSPasteboardItem] = DispatchQueue.main.sync {
+            _ = stage?.revealGuiApp(bundleIdentifier: bundle)
+            AxTree.focus(element)
+            if profile.input.valueSettable {
+                _ = AxTree.setValue(element, text)
+            }
+            let items = ClipboardPaste.replaceWith(text)
+            Keystroke.post(Keystroke.vKey, flags: .maskCommand)
+            return items
+        }
+        Thread.sleep(forTimeInterval: 0.45)
+        return DispatchQueue.main.sync {
+            let inserted = ClipboardPaste.inserted(text, in: element)
+            let enabled = AxTree.findButton(in: AxTree.application(pid: pid), labels: profile.send.labels)?.enabled == true
+            ClipboardPaste.restore(backup)
+            if inserted { return true }
+            return profile.input.emptyUnreliable && enabled
+        }
+    }
+
+    private static func waitForSend(pid: pid_t, profile: GuiClientProfile, input: AXUIElement, cancelled: @escaping () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if cancelled() { return false }
+            let pressed = DispatchQueue.main.sync { () -> Bool in
+                let application = AxTree.application(pid: pid)
+                if let button = AxTree.findButton(in: application, labels: profile.send.labels), button.enabled {
+                    AxTree.press(button.element)
+                    return true
+                }
+                return false
+            }
+            if pressed { return true }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        guard profile.send.fallback == "return" else { return false }
+        DispatchQueue.main.sync {
+            AxTree.focus(input)
+            Keystroke.post(Keystroke.returnKey)
+        }
+        return true
+    }
+
+    private static func waitForButtons(
+        profile: GuiClientProfile,
+        wasHidden: Bool,
+        timeout: TimeInterval,
+        stage: StageController?,
+        cancelled: @escaping () -> Bool,
+        withFocus: @escaping (@escaping () -> Bool) -> Bool
+    ) -> (finished: Bool, detail: String) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if cancelled() { return (false, "已取消") }
+            let ready = withFocus {
+                DispatchQueue.main.sync {
+                    _ = stage?.revealGuiApp(bundleIdentifier: profile.bundleId)
+                    guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleId).first else {
+                        return false
+                    }
+                    let application = AxTree.application(pid: running.processIdentifier)
+                    if !profile.completion.heading.isEmpty,
+                       AxTree.find(in: application, role: "AXHeading", label: profile.completion.heading) != nil {
+                        return true
+                    }
+                    return AxTree.findButton(in: application, labels: profile.completion.labels) != nil
+                }
+            }
+            if ready { return (true, "回复按钮已经出现") }
+            if wasHidden {
+                restore(bundle: profile.bundleId, wasHidden: true, stage: stage)
+            }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        return (false, "等待超时，没有看到回复结束")
+    }
+
+    private static func waitForLock(profile: GuiClientProfile, timeout: TimeInterval, cancelled: @escaping () -> Bool) -> (finished: Bool, detail: String) {
+        let root = expanded(profile.completion.path)
+        let baseline = Set(lockFiles(under: root))
+        let deadline = Date().addingTimeInterval(timeout)
+        var seen: Set<String> = []
+        while Date() < deadline {
+            if cancelled() { return (false, "已取消") }
+            let now = Set(lockFiles(under: root))
+            let fresh = now.subtracting(baseline)
+            if !fresh.isEmpty { seen.formUnion(fresh) }
+            if !seen.isEmpty && seen.isDisjoint(with: now) {
+                return (true, "会话锁已经释放")
+            }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        return (false, "等待超时，会话锁没有结束")
+    }
+
+    private static func waitForSQLiteStatus(profile: GuiClientProfile, timeout: TimeInterval, cancelled: @escaping () -> Bool) -> (finished: Bool, detail: String) {
+        let path = expanded(profile.completion.path).path
+        let baseline = ReadOnlySQLite.query(path, sql: "SELECT status FROM local_runtime_sessions ORDER BY rowid DESC LIMIT 1") ?? ""
+        let deadline = Date().addingTimeInterval(timeout)
+        var sawChange = false
+        while Date() < deadline {
+            if cancelled() { return (false, "已取消") }
+            let current = ReadOnlySQLite.query(path, sql: "SELECT status FROM local_runtime_sessions ORDER BY rowid DESC LIMIT 1") ?? ""
+            if current != baseline { sawChange = true }
+            if sawChange && isIdleStatus(current) { return (true, "会话已经空闲") }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        return (false, "等待超时，没有看到会话结束")
+    }
+
+    private static func isIdleStatus(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["idle", "completed", "complete", "done", "finished", "stopped", "success", "succeeded"].contains(text)
+    }
+
+    private static func lockFiles(under root: URL) -> [String] {
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
+        var found: [String] = []
+        for case let url as URL in enumerator where url.lastPathComponent == "session.lock" {
+            found.append(url.path)
+            if found.count > 200 { break }
+        }
+        return found
+    }
+
+    private static func expanded(_ path: String) -> URL {
+        let text = (path as NSString).expandingTildeInPath
+        if text.isEmpty { return homeDirectory() }
+        return URL(fileURLWithPath: text)
+    }
+
+    private static func homeDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
     }
 
     static func waitUntilIdle(
@@ -165,16 +374,6 @@ enum GuiDriver {
         return (false, "等待超时，没有看到对话结束")
     }
 
-    static func replyText(bundle: String, excluding label: String) -> String {
-        DispatchQueue.main.sync {
-            guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first else {
-                return ""
-            }
-            let application = AxTree.application(pid: running.processIdentifier)
-            return AxTree.tailText(in: application, excluding: label)
-        }
-    }
-
     private static func show(bundle: String, appPath: String, stage: StageController?) -> Bool {
         let visible = DispatchQueue.main.sync {
             stage?.revealGuiApp(bundleIdentifier: bundle) ?? false
@@ -199,27 +398,11 @@ enum GuiDriver {
         }
     }
 
-    private static func paste(_ text: String, into element: AXUIElement, stage: StageController?, bundle: String) -> Bool {
-        let backup: [NSPasteboardItem] = DispatchQueue.main.sync {
-            _ = stage?.revealGuiApp(bundleIdentifier: bundle)
-            AxTree.focus(element)
-            let items = ClipboardPaste.replaceWith(text)
-            Keystroke.post(Keystroke.vKey, flags: .maskCommand)
-            return items
-        }
-        Thread.sleep(forTimeInterval: 0.4)
-        return DispatchQueue.main.sync {
-            let ok = ClipboardPaste.inserted(text, in: element)
-            ClipboardPaste.restore(backup)
-            return ok
-        }
-    }
-
     private static func wait(seconds: TimeInterval, cancelled: @escaping () -> Bool) -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if cancelled() { return false }
-            Thread.sleep(forTimeInterval: 0.25)
+            Thread.sleep(forTimeInterval: 0.2)
         }
         return !cancelled()
     }

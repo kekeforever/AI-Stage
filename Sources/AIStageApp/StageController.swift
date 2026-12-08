@@ -63,7 +63,7 @@ final class StageController: ObservableObject {
     private var overviewWindow: OverviewWindowController?
     private var settingsWindow: SettingsWindowController?
     private var tasksWindow: TasksWindowController?
-    private let guiJobs = GuiJobServer()
+    let guiJobs = GuiJobServer()
     private var orchestratorCoreStorage: OrchestratorSupervisor?
 
     /// Created on the main thread the first time the app launches or opens 任务调度.
@@ -796,6 +796,30 @@ final class StageController: ObservableObject {
 
     func releaseGuiApp(bundleIdentifier: String) {
         guiPinnedBundles.remove(bundleIdentifier)
+    }
+
+    /// Not running counts as hidden, so a client we had to launch does not stay in front.
+    func guiWasHidden(bundleIdentifier: String) -> Bool {
+        guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first else {
+            return true
+        }
+        return running.isHidden
+    }
+
+    func restoreGuiApp(bundleIdentifier: String, wasHidden: Bool) {
+        guiPinnedBundles.remove(bundleIdentifier)
+        guard wasHidden else { return }
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first?.hide()
+    }
+
+    func openAccessibilitySettings() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility",
+        ]
+        for item in candidates {
+            if let url = URL(string: item), NSWorkspace.shared.open(url) { return }
+        }
     }
 
     func showStrip() {

@@ -1,6 +1,5 @@
 #if os(macOS)
 import ApplicationServices
-import Darwin
 import Foundation
 import AIStageCore
 
@@ -19,6 +18,22 @@ struct OrchestratorGuiTarget: Codable, Equatable {
     var workspace: String
     var bundleIdentifier: String
     var appPath: String
+    var allowSend: Bool
+
+    init(workspace: String = "", bundleIdentifier: String = "", appPath: String = "", allowSend: Bool = false) {
+        self.workspace = workspace
+        self.bundleIdentifier = bundleIdentifier
+        self.appPath = appPath
+        self.allowSend = allowSend
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        workspace = try container.decodeIfPresent(String.self, forKey: .workspace) ?? ""
+        bundleIdentifier = try container.decodeIfPresent(String.self, forKey: .bundleIdentifier) ?? ""
+        appPath = try container.decodeIfPresent(String.self, forKey: .appPath) ?? ""
+        allowSend = try container.decodeIfPresent(Bool.self, forKey: .allowSend) ?? false
+    }
 }
 
 struct OrchestratorGuiConfig: Codable, Equatable {
@@ -26,28 +41,26 @@ struct OrchestratorGuiConfig: Codable, Equatable {
     var targets: [String: OrchestratorGuiTarget]
 
     static var factory: OrchestratorGuiConfig {
-        OrchestratorGuiConfig(
-            enabled: false,
-            targets: [
-                GuiAgentSpec.antigravity.id: OrchestratorGuiTarget(
-                    workspace: "",
-                    bundleIdentifier: GuiAgentSpec.antigravity.bundleIdentifier,
-                    appPath: GuiAgentSpec.antigravity.appPath
-                ),
-                GuiAgentSpec.minimax.id: OrchestratorGuiTarget(
-                    workspace: "",
-                    bundleIdentifier: GuiAgentSpec.minimax.bundleIdentifier,
-                    appPath: GuiAgentSpec.minimax.appPath
-                ),
-            ]
-        )
+        var targets: [String: OrchestratorGuiTarget] = [:]
+        for profile in GuiClientCatalog.bundled() {
+            targets[profile.id] = OrchestratorGuiTarget(
+                workspace: "",
+                bundleIdentifier: profile.bundleId,
+                appPath: profile.appPath,
+                allowSend: false
+            )
+        }
+        return OrchestratorGuiConfig(enabled: false, targets: targets)
     }
 
-    func target(for spec: GuiAgentSpec) -> OrchestratorGuiTarget {
-        targets[spec.id] ?? OrchestratorGuiTarget(
+    func target(for id: String) -> OrchestratorGuiTarget {
+        if let found = targets[id] { return found }
+        let profile = GuiClientCatalog.named(id)
+        return OrchestratorGuiTarget(
             workspace: "",
-            bundleIdentifier: spec.bundleIdentifier,
-            appPath: spec.appPath
+            bundleIdentifier: profile?.bundleId ?? "",
+            appPath: profile?.appPath ?? "",
+            allowSend: false
         )
     }
 }
@@ -71,11 +84,7 @@ struct GuiJobSnapshot: Equatable {
             "progress": progress,
             "summary": summary,
             "error": error ?? NSNull(),
-            "located": [
-                "found": found,
-                "role": role,
-                "title": title,
-            ],
+            "located": ["found": found, "role": role, "title": title],
         ]
     }
 }
@@ -95,8 +104,9 @@ final class GuiJobRecord {
     var title: String
     var found: Bool
     var cancelRequested: Bool
+    var profile: GuiClientProfile
 
-    init(id: String, agent: String, workspace: String, prompt: String, dryRun: Bool, timeout: TimeInterval) {
+    init(id: String, agent: String, workspace: String, prompt: String, dryRun: Bool, timeout: TimeInterval, profile: GuiClientProfile) {
         self.id = id
         self.state = "queued"
         self.dryRun = dryRun
@@ -110,34 +120,28 @@ final class GuiJobRecord {
         self.title = ""
         self.found = false
         self.cancelRequested = false
+        self.profile = profile
     }
 
     var snapshot: GuiJobSnapshot {
         GuiJobSnapshot(
-            id: id,
-            state: state,
-            dryRun: dryRun,
-            progress: progress,
-            summary: summary,
-            error: error,
-            role: role,
-            title: title,
-            found: found
+            id: id, state: state, dryRun: dryRun, progress: progress, summary: summary,
+            error: error, role: role, title: title, found: found
         )
     }
 }
 
-/// Accepts GUI jobs on 127.0.0.1 and runs them one at a time.
+/// Loopback jobs for desktop clients. Each client has its own queue. Focus and the clipboard are global.
 final class GuiJobServer {
     static let port: UInt16 = 8766
 
     weak var stage: StageController?
     private(set) var listening = false
     private let lock = NSLock()
+    private let focusLock = NSLock()
     private var records: [String: GuiJobRecord] = [:]
-    private var queue: [String] = []
-    private var draining = false
-    private let worker = DispatchQueue(label: "ai-stage.gui-jobs")
+    private var queues: [String: [String]] = [:]
+    private var draining: Set<String> = []
     private let http = LoopbackHTTPServer()
     private let configLock = NSLock()
 
@@ -146,7 +150,7 @@ final class GuiJobServer {
             self?.handle(method: method, path: path, body: body) ?? (500, Data("{}".utf8))
         }
         do {
-            try http.start(port: GuiJobServer.port)
+            _ = try http.start(port: GuiJobServer.port)
             listening = true
         } catch {
             listening = false
@@ -170,6 +174,14 @@ final class GuiJobServer {
         Self.saveConfig(config)
     }
 
+    func setAllowSend(agent: String, allowed: Bool) {
+        var config = currentConfig()
+        var target = config.target(for: agent)
+        target.allowSend = allowed
+        config.targets[agent] = target
+        updateConfig(config)
+    }
+
     func snapshot(_ id: String) -> GuiJobSnapshot? {
         lock.lock()
         defer { lock.unlock() }
@@ -177,24 +189,24 @@ final class GuiJobServer {
     }
 
     @discardableResult
-    func enqueue(agent: String, workspace: String, prompt: String, dryRun: Bool, timeout: TimeInterval, id: String? = nil) -> GuiJobSnapshot {
+    func enqueue(profile: GuiClientProfile, workspace: String, prompt: String, dryRun: Bool, timeout: TimeInterval, id: String? = nil) -> GuiJobSnapshot {
         let record = GuiJobRecord(
             id: id ?? "job_\(UUID().uuidString.prefix(8))",
-            agent: agent,
+            agent: profile.id,
             workspace: workspace,
             prompt: prompt,
             dryRun: dryRun,
-            timeout: timeout
+            timeout: timeout,
+            profile: profile
         )
         lock.lock()
         records[record.id] = record
-        queue.append(record.id)
-        let start = !draining
-        draining = true
+        queues[profile.id, default: []].append(record.id)
+        let start = draining.insert(profile.id).inserted
         let snap = record.snapshot
         lock.unlock()
         if start {
-            worker.async { [weak self] in self?.drain() }
+            DispatchQueue.global().async { [weak self] in self?.drain(profile.id) }
         }
         return snap
     }
@@ -211,15 +223,17 @@ final class GuiJobServer {
         lock.unlock()
     }
 
-    private func drain() {
+    private func drain(_ agent: String) {
         while true {
             lock.lock()
-            guard let id = queue.first else {
-                draining = false
+            guard var pending = queues[agent], !pending.isEmpty else {
+                queues[agent] = nil
+                draining.remove(agent)
                 lock.unlock()
                 return
             }
-            queue.removeFirst()
+            let id = pending.removeFirst()
+            queues[agent] = pending
             let record = records[id]
             let skip = record?.cancelRequested == true
             if skip {
@@ -238,57 +252,57 @@ final class GuiJobServer {
 
     private func run(_ record: GuiJobRecord) {
         let config = currentConfig()
-        guard var spec = GuiAgentSpec.named(record.agent) else {
-            finish(record, state: "failed", progress: "失败", error: "没有这个图形适配器")
+        if !record.dryRun && !config.target(for: record.agent).allowSend {
+            finish(record, state: "disabled", progress: "未允许", error: "还没允许向 \(record.profile.displayName) 发送")
             return
-        }
-        let target = config.target(for: spec)
-        if !target.bundleIdentifier.isEmpty { spec.bundleIdentifier = target.bundleIdentifier }
-        if !target.appPath.isEmpty { spec.appPath = target.appPath }
-        if !record.dryRun {
-            if !spec.canSend {
-                finish(record, state: "disabled", progress: "未启用", error: "\(spec.displayName) 的发送留到下一版")
-                return
-            }
-            let allowed = config.enabled && GuiWorkspaceGuard.allowsSend(
-                configuredRoot: target.workspace,
-                jobWorkspace: record.workspace
-            )
-            if !allowed {
-                finish(record, state: "disabled", progress: "未启用", error: "图形发送未启用，或任务目录不在配置的工作区里")
-                return
-            }
         }
         if !AXIsProcessTrusted() {
             finish(record, state: "failed", progress: "没有辅助功能权限", error: "没有辅助功能权限。重新安装 AI Stage 后要在系统设置里再授权一次。")
             return
         }
-        progress(record, "正在显示 \(spec.displayName)")
-        let outcome = GuiDriver.perform(
-            spec: spec,
+        progress(record, "正在打开 \(record.profile.displayName) 的新对话")
+        focusLock.lock()
+        let outcome = GuiDriver.openAndSend(
+            profile: record.profile,
             prompt: record.prompt,
+            project: record.workspace,
             dryRun: record.dryRun,
             stage: stage,
             cancelled: { [weak self] in self?.isCancelled(record.id) ?? true }
         )
+        if !outcome.sent {
+            GuiDriver.restore(bundle: record.profile.bundleId, wasHidden: outcome.wasHidden, stage: stage)
+        }
+        focusLock.unlock()
         lock.lock()
         record.found = outcome.found
         record.role = outcome.role
         record.title = outcome.title
         lock.unlock()
-        if record.dryRun || !outcome.sent {
+        if !outcome.sent {
             let state = outcome.found && record.dryRun ? "finished" : "failed"
-            finish(record, state: state, progress: outcome.detail, summary: outcome.detail, error: outcome.sent || outcome.found && record.dryRun ? nil : outcome.detail)
+            finish(record, state: state, progress: outcome.detail, summary: outcome.detail, error: outcome.found && record.dryRun ? nil : outcome.detail)
             return
         }
         progress(record, "已发送，正在等它做完")
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let wait = GuiDriver.waitUntilIdle(
-            home: home,
-            workspace: record.workspace,
+        let wait = GuiDriver.waitForCompletion(
+            profile: record.profile,
+            project: record.workspace,
+            wasHidden: outcome.wasHidden,
             timeout: record.timeout,
-            cancelled: { [weak self] in self?.isCancelled(record.id) ?? true }
+            stage: stage,
+            cancelled: { [weak self] in self?.isCancelled(record.id) ?? true },
+            withFocus: { [weak self] body in
+                self?.focusLock.lock()
+                let value = body()
+                self?.focusLock.unlock()
+                return value
+            }
         )
+        focusLock.lock()
+        let reply = wait.finished ? GuiDriver.readReply(profile: record.profile, stage: stage) : ""
+        GuiDriver.restore(bundle: record.profile.bundleId, wasHidden: outcome.wasHidden, stage: stage)
+        focusLock.unlock()
         if isCancelled(record.id) {
             finish(record, state: "cancelled", progress: "已取消", error: "已取消")
             return
@@ -297,7 +311,6 @@ final class GuiJobServer {
             finish(record, state: "timeout", progress: wait.detail, error: wait.detail)
             return
         }
-        let reply = GuiDriver.replyText(bundle: spec.bundleIdentifier, excluding: spec.inputLabel)
         let summary = reply.isEmpty ? "已完成，但没有从界面读到回复正文" : reply
         finish(record, state: "finished", progress: wait.detail, summary: summary, error: nil)
     }
@@ -332,6 +345,9 @@ final class GuiJobServer {
         if method == "GET" && parts == "/gui/config" {
             return json(200, configJSON(currentConfig()))
         }
+        if method == "GET" && parts == "/gui/clients" {
+            return json(200, ["clients": clientSnapshots()])
+        }
         if method == "POST" && parts == "/gui/jobs" {
             return acceptJob(body)
         }
@@ -359,22 +375,41 @@ final class GuiJobServer {
         let dryRun = (object["dry_run"] as? NSNumber)?.boolValue ?? false
         let timeout = (object["timeout_s"] as? NSNumber)?.doubleValue ?? 600
         let id = (object["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        guard GuiAgentSpec.named(agent) != nil else {
-            return json(400, ["error": "未知的图形适配器"])
+        guard let profile = profile(from: object, agent: agent) else {
+            return json(400, ["error": "未知的客户端"])
         }
-        if !dryRun {
-            let config = currentConfig()
-            let spec = GuiAgentSpec.named(agent)!
-            if !spec.canSend {
-                return json(409, ["error": "\(spec.displayName) 的发送留到下一版", "state": "disabled"])
-            }
-            let root = config.target(for: spec).workspace
-            if !config.enabled || !GuiWorkspaceGuard.allowsSend(configuredRoot: root, jobWorkspace: workspace) {
-                return json(403, ["error": "图形发送未启用，或任务目录不在配置的工作区里", "state": "disabled"])
-            }
+        if !dryRun && !currentConfig().target(for: agent).allowSend {
+            return json(403, ["error": "还没允许向 \(profile.displayName) 发送", "state": "disabled"])
         }
-        let snap = enqueue(agent: agent, workspace: workspace, prompt: prompt, dryRun: dryRun, timeout: max(30, timeout), id: id)
+        let snap = enqueue(profile: profile, workspace: workspace, prompt: prompt, dryRun: dryRun, timeout: max(30, timeout), id: id)
         return json(200, snap.json)
+    }
+
+    private func profile(from object: [String: Any], agent: String) -> GuiClientProfile? {
+        if let raw = object["profile"] as? [String: Any],
+           let data = try? JSONSerialization.data(withJSONObject: ["clients": [raw]]),
+           let loaded = try? GuiClientCatalog.load(from: data).first {
+            return loaded
+        }
+        return GuiClientCatalog.named(agent)
+    }
+
+    private func clientSnapshots() -> [[String: Any]] {
+        let trusted = AXIsProcessTrusted()
+        lock.lock()
+        let running = draining
+        lock.unlock()
+        return GuiClientCatalog.bundled().map { profile in
+            let target = currentConfig().target(for: profile.id)
+            let installed = FileManager.default.fileExists(atPath: profile.appPath)
+            return [
+                "id": profile.id,
+                "installed": installed,
+                "trusted": trusted,
+                "allow_send": target.allowSend,
+                "running": running.contains(profile.id),
+            ]
+        }
     }
 
     private func configJSON(_ config: OrchestratorGuiConfig) -> [String: Any] {
@@ -384,6 +419,7 @@ final class GuiJobServer {
                 "workspace": value.workspace,
                 "bundleIdentifier": value.bundleIdentifier,
                 "appPath": value.appPath,
+                "allowSend": value.allowSend,
             ]
         }
         return ["enabled": config.enabled, "targets": targets]
@@ -413,153 +449,6 @@ final class GuiJobServer {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(config) else { return }
         try? data.write(to: OrchestratorPaths.guiConfig, options: .atomic)
-    }
-}
-
-final class LoopbackHTTPServer {
-    var handler: ((String, String, Data) -> (Int, Data))?
-    private let queue = DispatchQueue(label: "ai-stage.gui-http")
-    private var listenFD: Int32 = -1
-    private var source: DispatchSourceRead?
-
-    func start(port: UInt16) throws {
-        let sock = socket(AF_INET, SOCK_STREAM, 0)
-        guard sock >= 0 else { throw CocoaError(.fileWriteUnknown) }
-        var reuse: Int32 = 1
-        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        let converted = withUnsafeMutablePointer(to: &addr.sin_addr) { pointer in
-            inet_pton(AF_INET, "127.0.0.1", pointer)
-        }
-        guard converted == 1 else {
-            Darwin.close(sock)
-            throw CocoaError(.fileWriteUnknown)
-        }
-        let bound = withUnsafePointer(to: &addr) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { rebound in
-                Darwin.bind(sock, rebound, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bound == 0, Darwin.listen(sock, 16) == 0 else {
-            Darwin.close(sock)
-            throw CocoaError(.fileWriteUnknown)
-        }
-        let flags = fcntl(sock, F_GETFL, 0)
-        _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
-        listenFD = sock
-        let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: queue)
-        source.setEventHandler { [weak self] in
-            self?.acceptPending()
-        }
-        source.setCancelHandler {
-            Darwin.close(sock)
-        }
-        self.source = source
-        source.resume()
-    }
-
-    func stop() {
-        let current = listenFD
-        listenFD = -1
-        if current >= 0 {
-            Darwin.shutdown(current, SHUT_RDWR)
-        }
-        source?.cancel()
-        source = nil
-    }
-
-    private func acceptPending() {
-        while listenFD >= 0 {
-            var addr = sockaddr_in()
-            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let client = withUnsafeMutablePointer(to: &addr) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { rebound in
-                    Darwin.accept(self.listenFD, rebound, &length)
-                }
-            }
-            if client < 0 { return }
-            var nosig: Int32 = 1
-            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
-            var timeout = timeval(tv_sec: 3, tv_usec: 0)
-            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-            serve(client)
-        }
-    }
-
-    private func serve(_ client: Int32) {
-        defer { Darwin.close(client) }
-        guard let request = readRequest(client), let handler else {
-            writeAll(client, response(400, Data("{}".utf8)))
-            return
-        }
-        let (status, body) = handler(request.method, request.path, request.body)
-        writeAll(client, response(status, body))
-    }
-
-    private func readRequest(_ client: Int32) -> (method: String, path: String, body: Data)? {
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 8192)
-        while buffer.count < 1_000_000 {
-            let count = Darwin.read(client, &chunk, chunk.count)
-            if count <= 0 { break }
-            buffer.append(contentsOf: chunk.prefix(count))
-            guard let marker = buffer.range(of: Data("\r\n\r\n".utf8)) else { continue }
-            let headerData = buffer.subdata(in: 0..<marker.lowerBound)
-            guard let header = String(data: headerData, encoding: .utf8) else { return nil }
-            let length = contentLength(header)
-            var body = buffer.subdata(in: marker.upperBound..<buffer.endIndex)
-            while body.count < length && body.count < 1_000_000 {
-                let more = Darwin.read(client, &chunk, chunk.count)
-                if more <= 0 { break }
-                body.append(contentsOf: chunk.prefix(more))
-            }
-            if body.count > length { body = body.prefix(length) }
-            guard let first = header.split(separator: "\r\n", omittingEmptySubsequences: false).first else { return nil }
-            let fields = first.split(separator: " ")
-            guard fields.count >= 2 else { return nil }
-            return (String(fields[0]), String(fields[1]), body)
-        }
-        return nil
-    }
-
-    private func contentLength(_ header: String) -> Int {
-        for line in header.split(separator: "\r\n") where line.lowercased().hasPrefix("content-length:") {
-            let value = line.split(separator: ":", maxSplits: 1).last?.trimmingCharacters(in: .whitespaces) ?? ""
-            return Int(value) ?? 0
-        }
-        return 0
-    }
-
-    private func response(_ status: Int, _ body: Data) -> Data {
-        let reason: String
-        switch status {
-        case 200: reason = "OK"
-        case 400: reason = "Bad Request"
-        case 403: reason = "Forbidden"
-        case 404: reason = "Not Found"
-        case 409: reason = "Conflict"
-        default: reason = "Error"
-        }
-        let header = "HTTP/1.0 \(status) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        var data = Data(header.utf8)
-        data.append(body)
-        return data
-    }
-
-    private func writeAll(_ fd: Int32, _ data: Data) {
-        data.withUnsafeBytes { raw in
-            guard var pointer = raw.baseAddress else { return }
-            var left = data.count
-            while left > 0 {
-                let wrote = Darwin.write(fd, pointer, left)
-                if wrote <= 0 { return }
-                left -= wrote
-                pointer = pointer.advanced(by: wrote)
-            }
-        }
     }
 }
 #endif

@@ -14,18 +14,23 @@ def new_id(prefix: str) -> str:
 @dataclass
 class Task:
     prompt: str
-    repo: str
+    project: str = ""
     id: str = field(default_factory=lambda: new_id("task"))
-    base_ref: str = "HEAD"
-    test_cmd: str | None = None
     timeout_s: float = 600
     strategy: str = "auto"
-    mode: str = "auto"
     agent: str | None = None
+    base_ref: str = ""
+    test_cmd: str | None = None
+    mode: str = "gui"
     attachments: list[str] = field(default_factory=list)
 
+    @property
+    def repo(self) -> str:
+        return self.project
+
     def repo_path(self) -> Path:
-        return Path(self.repo).expanduser()
+        text = self.project.strip()
+        return Path(text).expanduser() if text else Path()
 
 
 @dataclass

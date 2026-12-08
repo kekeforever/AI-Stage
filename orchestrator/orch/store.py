@@ -112,7 +112,7 @@ class Store:
                 (
                     task.id,
                     task.prompt,
-                    str(task.repo_path()),
+                    task.project,
                     task.base_ref,
                     task.test_cmd,
                     task.timeout_s,
@@ -282,6 +282,7 @@ class Store:
             "id": row["id"],
             "prompt": row["prompt"],
             "repo": row["repo"],
+            "project": row["repo"],
             "base_ref": row["base_ref"],
             "test_cmd": row["test_cmd"],
             "status": row["status"],

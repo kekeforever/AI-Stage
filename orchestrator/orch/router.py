@@ -1,16 +1,16 @@
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from orch.bandit import Bandit
+from orch.deepseek import ROUTER_SYSTEM, complete_chat, parse_router_json
 from orch.models import AgentProfile, Health, Task, TaskTags, Weights
 
 STRATEGY_LABELS = {
-    "single": "单智能体",
-    "race": "前两名赛马",
-    "pipeline": "方案→实现→审查",
+    "single": "单个",
+    "race": "赛马",
+    "pipeline": "流水线",
 }
 
 
@@ -57,6 +57,8 @@ class RouteDecision:
     roles: dict[str, str | None] | None = None
     explanation: str = ""
     note: str = ""
+    source: str = "rules"
+    reason: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -69,13 +71,9 @@ class RouteDecision:
             "roles": self.roles,
             "explanation": self.explanation,
             "note": self.note,
+            "source": self.source,
+            "reason": self.reason,
         }
-
-    def score_of(self, name: str) -> float:
-        for item in self.ranked:
-            if item.name == name:
-                return item.score
-        return 0.0
 
 
 def score_agent(
@@ -92,8 +90,7 @@ def score_agent(
     cost_penalty = cost_weight * profile.cost
     latency_penalty = weights.latency * (1.0 - profile.speed)
     queue_penalty = weights.queue * float(queue_depth)
-    gui_penalty = weights.gui_penalty if profile.channel == "gui" else 0.0
-    total = skill * success_rate - cost_penalty - latency_penalty - queue_penalty - gui_penalty
+    total = skill * success_rate - cost_penalty - latency_penalty - queue_penalty
     return Score(
         name=profile.name,
         display_name=profile.display_name,
@@ -103,11 +100,54 @@ def score_agent(
         cost_penalty=cost_penalty,
         latency_penalty=latency_penalty,
         queue_penalty=queue_penalty,
-        gui_penalty=gui_penalty,
+        gui_penalty=0.0,
         sampled=False,
         success_mean=success_rate if success_mean is None else success_mean,
         observations=observations,
     )
+
+
+def classify_rules(prompt: str) -> TaskTags:
+    if any(word in prompt for word in ("审查", "评审", "review")):
+        kind = "review"
+    elif any(word in prompt for word in ("测试", "test", "pytest")):
+        kind = "test"
+    elif any(word in prompt for word in ("重构", "refactor")):
+        kind = "refactor"
+    elif any(word in prompt for word in ("文档", "readme", "说明")):
+        kind = "docs"
+    elif any(word in prompt for word in ("修复", "bug", "崩溃")):
+        kind = "bugfix"
+    elif any(word in prompt for word in ("方案", "设计", "计划")):
+        kind = "plan"
+    elif any(word in prompt for word in ("实现", "添加", "功能", "写一个")):
+        kind = "feature"
+    else:
+        kind = "other"
+    difficulty = "hard" if any(word in prompt for word in ("重构", "架构", "迁移")) else "medium"
+    vision = any(word in prompt for word in ("截图", "图片", "界面"))
+    return TaskTags(type=kind, difficulty=difficulty, needs_vision=vision)
+
+
+def render_explanation(
+    strategy: str,
+    names: list[str],
+    source: str,
+    reason: str,
+    note: str,
+) -> str:
+    label = STRATEGY_LABELS.get(strategy, strategy)
+    who = "、".join(names) if names else "没有可用的客户端"
+    if not names:
+        text = f"没有可以派发的客户端。{note}".strip()
+        return text
+    if source == "deepseek":
+        text = f"交给 {who}，走{label}。{reason}".strip()
+    else:
+        text = f"交给 {who}，走{label}。这次按规则选的，没有用 DeepSeek。"
+    if note:
+        text = f"{text}{note}"
+    return text
 
 
 def route(
@@ -115,228 +155,212 @@ def route(
     profiles: list[AgentProfile],
     health: dict[str, Health],
     bandit: Bandit,
-    tags: TaskTags,
     weights: Weights,
-    queue_depth: Callable[[AgentProfile], float],
-    cooldowns: Callable[[str], float],
-    now: float,
-    explore: bool,
+    api_key: str = "",
+    explore: bool = True,
+    disabled_reasons: dict[str, str] | None = None,
+    complete: Callable[..., str] = complete_chat,
 ) -> RouteDecision:
+    disabled_reasons = disabled_reasons or {}
+    tags = classify_rules(task.prompt)
     skipped: list[dict] = []
-    available: list[AgentProfile] = []
+    usable: list[AgentProfile] = []
     for profile in profiles:
-        state = health.get(profile.name)
-        if state is None:
-            skipped.append(_skip(profile, "没有适配器"))
-            continue
         if not profile.implemented:
-            skipped.append(_skip(profile, state.reason or "这一版还不会把任务发给它"))
+            skipped.append({"name": profile.name, "reason": disabled_reasons.get(profile.name) or "已停用"})
             continue
-        if not state.ok:
-            skipped.append(_skip(profile, state.reason or "不可用"))
+        item = health.get(profile.name)
+        if item is None or not item.ok:
+            skipped.append({"name": profile.name, "reason": item.reason if item else "不可用"})
             continue
-        if task.mode == "cli" and profile.channel != "cli":
-            skipped.append(_skip(profile, "这次只要命令行"))
-            continue
-        if task.mode == "gui" and profile.channel != "gui":
-            skipped.append(_skip(profile, "这次只要图形界面"))
-            continue
-        until = cooldowns(profile.name)
-        if until > now:
-            skipped.append(_skip(profile, f"额度冷却中，到 {format_local(until)}"))
-            continue
-        available.append(profile)
+        usable.append(profile)
 
     ranked: list[Score] = []
-    for profile in available:
+    by_name = {profile.name: profile for profile in usable}
+    for profile in usable:
         mean = bandit.mean(profile.name, tags.type)
-        observed = bandit.observations(profile.name, tags.type)
-        success = bandit.sample(profile.name, tags.type) if explore else mean
+        observations = bandit.observations(profile.name, tags.type)
+        rate = bandit.sample(profile.name, tags.type) if explore else mean
         scored = score_agent(
             profile,
             tags,
-            success,
-            queue_depth(profile),
+            rate,
+            0.0,
             weights,
             success_mean=mean,
-            observations=observed,
+            observations=observations,
         )
         scored.sampled = explore
         ranked.append(scored)
     ranked.sort(key=lambda item: item.score, reverse=True)
 
-    names = [item.name for item in ranked]
-    if task.agent and task.agent in names:
-        names = [task.agent] + [name for name in names if name != task.agent]
-        ranked = _reorder(ranked, names)
-
-    strategy, note = select_strategy(task, tags, len(names))
+    source = "rules"
+    reason = ""
+    note = ""
+    strategy = task.strategy if task.strategy in {"single", "race", "pipeline"} else "auto"
+    chosen: list[str] = []
     roles: dict[str, str | None] | None = None
-    if strategy == "single":
-        chosen = names[:1]
-        fallback = names[1:]
-    elif strategy == "race":
-        chosen = names[:2]
-        fallback = names[2:]
-    else:
-        roles = _assign_pipeline(names, profiles, tags)
-        chosen = [name for name in (roles["plan"], roles["code"], roles["review"]) if name]
-        # Preserve order while dropping duplicates (plan and code can be the same person).
-        deduped: list[str] = []
-        for name in chosen:
-            if name not in deduped:
-                deduped.append(name)
-        chosen = deduped
-        fallback = [name for name in names if name not in chosen]
+    deepseek_failed = False
 
-    decision = RouteDecision(
+    if strategy == "single" and task.agent:
+        if task.agent in by_name:
+            chosen = [task.agent]
+            strategy = "single"
+        else:
+            note = "指定的客户端现在不能用。"
+    elif strategy == "pipeline":
+        strategy, chosen, roles, pipeline_note = _pipeline(ranked, by_name)
+        note = pipeline_note
+    elif api_key.strip():
+        try:
+            parsed = _ask(api_key.strip(), task, usable, strategy, complete)
+            source = "deepseek"
+            reason = str(parsed.get("reason") or "").strip()
+            if strategy == "auto":
+                wanted = str(parsed.get("strategy") or "single")
+                strategy = wanted if wanted in {"single", "race"} else "single"
+            picked = [str(item) for item in (parsed.get("clients") or []) if str(item) in by_name]
+            chosen = _fit_count(strategy, picked, [item.name for item in ranked])
+        except Exception as exc:
+            deepseek_failed = True
+            note = f"DeepSeek 没有答上（{exc}），已改用规则。"
+            source = "rules"
+    else:
+        note = "没有 DeepSeek 密钥，已改用规则。"
+
+    if not chosen:
+        if source == "deepseek":
+            note = "DeepSeek 的选择不在可用客户端里，已改用规则。"
+            source = "rules"
+            reason = ""
+        rules_strategy, rules_chosen, rules_roles, rules_note = _rules(task, ranked, by_name, strategy)
+        strategy = rules_strategy
+        chosen = rules_chosen
+        roles = rules_roles
+        if rules_note and not deepseek_failed:
+            note = (note + rules_note).strip()
+        elif rules_note and deepseek_failed:
+            note = note
+    elif strategy == "pipeline" and roles is None:
+        strategy, chosen, roles, pipeline_note = _pipeline(ranked, by_name)
+        note = (note + pipeline_note).strip()
+
+    names = [by_name[item].display_name for item in chosen if item in by_name]
+    explanation = render_explanation(strategy, names, source, reason, note)
+    return RouteDecision(
         strategy=strategy,
         tags=tags,
         ranked=ranked,
         chosen=chosen,
-        fallback=fallback,
+        fallback=[item.name for item in ranked if item.name not in chosen],
         skipped=skipped,
         roles=roles,
+        explanation=explanation,
         note=note,
-    )
-    decision.explanation = explain(decision)
-    return decision
-
-
-def explain(decision: RouteDecision) -> str:
-    tags = decision.tags
-    bits = [f"任务标记为 {tags.type} / {tags.difficulty}"]
-    if tags.language and tags.language != "unknown":
-        bits[0] += f"，语言 {tags.language}"
-    flags = []
-    if tags.needs_vision:
-        flags.append("需要看图")
-    if tags.cost_sensitive:
-        flags.append("偏好低成本")
-    if flags:
-        bits.append("，".join(flags))
-    bits.append(f"策略是{STRATEGY_LABELS.get(decision.strategy, decision.strategy)}")
-    if decision.note:
-        bits.append(decision.note)
-    if decision.ranked:
-        top = decision.ranked[0]
-        if decision.chosen and decision.chosen[0] != top.name:
-            top = next((item for item in decision.ranked if item.name == decision.chosen[0]), top)
-        bits.append(_score_sentence(top))
-        if len(decision.ranked) > 1:
-            bits.append(
-                "；".join(
-                    f"{item.display_name} 后验均值 {item.success_mean:.2f}（观察 {item.observations} 次）"
-                    for item in decision.ranked
-                )
-            )
-    if decision.strategy == "single" and decision.fallback:
-        names = "、".join(_display(decision, name) for name in decision.fallback)
-        bits.append(f"失败、超时或额度不足时依次改派 {names}")
-    if decision.strategy == "race" and len(decision.chosen) == 2:
-        bits.append(
-            "赛马："
-            + " 与 ".join(_display(decision, name) for name in decision.chosen)
-            + "，用测试是否通过来分出先后"
-        )
-    if decision.strategy == "pipeline" and decision.roles:
-        plan = _display(decision, decision.roles.get("plan") or "")
-        code = _display(decision, decision.roles.get("code") or "")
-        review = decision.roles.get("review")
-        sentence = f"流水线：{plan} 写方案，{code} 实现"
-        if review:
-            sentence += f"，{_display(decision, review)} 审查"
-        bits.append(sentence)
-    if decision.skipped:
-        reasons = "；".join(f"{item['display_name']}（{item['reason']}）" for item in decision.skipped)
-        bits.append(f"跳过 {reasons}")
-    if not decision.chosen:
-        bits.append("现在没有可派的智能体")
-    return "。".join(bits) + "。"
-
-
-def select_strategy(task: Task, tags: TaskTags, available: int) -> tuple[str, str]:
-    requested = task.strategy if task.strategy in {"single", "race", "pipeline"} else "auto"
-    if task.agent and requested == "auto":
-        return "single", "已指定智能体，使用单路执行"
-    if requested == "race":
-        if available < 2:
-            return "single", "可用的智能体不足两个，赛马改为单路"
-        return "race", ""
-    if requested == "pipeline":
-        if available < 2:
-            return "single", "可用的智能体不足两个，流水线改为单路"
-        return "pipeline", ""
-    if requested == "single":
-        return "single", ""
-    if available < 2 or tags.cost_sensitive:
-        return "single", ""
-    if tags.type in {"refactor", "review"} and tags.difficulty == "hard":
-        return "pipeline", "难题重构走方案、实现、审查"
-    if tags.difficulty == "hard":
-        return "race", "难题且不赶成本，让前两名同时做，再用测试裁决"
-    return "single", ""
-
-
-def _role_skill(profile: AgentProfile, role: str, tags: TaskTags) -> float:
-    """Planner uses `plan`, coder uses the task-type skill, reviewer uses `review`.
-
-    Missing `plan` falls back to `default`, not to `review`, so a strong reviewer
-    is not automatically chosen to plan.
-    """
-
-    if role == "code":
-        return profile.skill_for(tags)
-    key = "plan" if role == "plan" else "review"
-    if key in profile.skills:
-        return float(profile.skills[key])
-    return float(profile.skills.get("default", 0.5))
-
-
-def _assign_pipeline(names: list[str], profiles: list[AgentProfile], tags: TaskTags) -> dict[str, str | None]:
-    by_name = {profile.name: profile for profile in profiles}
-    planner = max(names, key=lambda name: _role_skill(by_name[name], "plan", tags))
-    coder = max(names, key=lambda name: _role_skill(by_name[name], "code", tags))
-    # Fewer people than stages is fine: the best reviewer runs review even if they also planned.
-    reviewer = max(names, key=lambda name: _role_skill(by_name[name], "review", tags))
-    return {"plan": planner, "code": coder, "review": reviewer}
-
-
-def _reorder(ranked: list[Score], names: list[str]) -> list[Score]:
-    by_name = {item.name: item for item in ranked}
-    return [by_name[name] for name in names if name in by_name]
-
-
-def format_local(epoch: float) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch))
-
-
-def _score_sentence(top: Score) -> str:
-    mean = f"后验均值 {top.success_mean:.2f}（观察 {top.observations} 次）"
-    draw = ""
-    if top.sampled and abs(top.success_rate - top.success_mean) >= 0.005:
-        draw = f"，这次抽样 {top.success_rate:.2f} 只用于排序"
-    used = top.success_rate
-    return (
-        f"首选 {top.display_name}：{mean}{draw}。"
-        f"技能 {top.skill:.2f} × {used:.2f}"
-        f" − 成本 {top.cost_penalty:.2f}"
-        f" − 延迟 {top.latency_penalty:.2f}"
-        f" − 队列 {top.queue_penalty:.2f}"
-        + (f" − 图形通道 {top.gui_penalty:.2f}" if top.gui_penalty else "")
-        + f" = {top.score:.2f}"
+        source=source,
+        reason=reason,
     )
 
 
-def _skip(profile: AgentProfile, reason: str) -> dict:
-    return {"name": profile.name, "display_name": profile.display_name, "reason": reason}
+def _ask(api_key: str, task: Task, usable: list[AgentProfile], strategy: str, complete: Callable[..., str]) -> dict:
+    catalog = [
+        {"id": profile.name, "name": profile.display_name, "skills": profile.skills}
+        for profile in usable
+    ]
+    hint = "按任务内容决定 single 或 race。" if strategy == "auto" else f"strategy 必须是 {strategy}。"
+    if strategy == "race":
+        hint += "clients 选 2 个，最多 3 个。"
+    if strategy == "single":
+        hint += "clients 只选 1 个。"
+    messages = [
+        {"role": "system", "content": ROUTER_SYSTEM},
+        {
+            "role": "user",
+            "content": f"任务：{task.prompt}\n项目目录：{task.project or '无'}\n{hint}\n可选客户端：{catalog}",
+        },
+    ]
+    return parse_router_json(complete(api_key, messages))
 
 
-def _display(decision: RouteDecision, name: str) -> str:
-    for item in decision.ranked:
-        if item.name == name:
-            return item.display_name
-    for item in decision.skipped:
-        if item["name"] == name:
-            return item["display_name"]
-    return name
+def _fit_count(strategy: str, picked: list[str], ranked_names: list[str]) -> list[str]:
+    unique: list[str] = []
+    for name in picked:
+        if name not in unique:
+            unique.append(name)
+    if strategy == "race":
+        if len(unique) >= 2:
+            return unique[:3]
+        for name in ranked_names:
+            if name not in unique:
+                unique.append(name)
+            if len(unique) >= 2:
+                break
+        return unique[:3]
+    if strategy == "single":
+        return unique[:1]
+    return unique
+
+
+def _rules(
+    task: Task,
+    ranked: list[Score],
+    by_name: dict[str, AgentProfile],
+    requested: str,
+) -> tuple[str, list[str], dict[str, str | None] | None, str]:
+    names = [item.name for item in ranked]
+    if not names:
+        return "single", [], None, ""
+    strategy = requested
+    if strategy == "auto":
+        if any(word in task.prompt for word in ("比较", "赛马", "哪个更好", "两种")) and len(names) >= 2:
+            strategy = "race"
+        else:
+            strategy = "single"
+    if strategy == "race":
+        if len(names) < 2:
+            return "single", names[:1], None, "可用的客户端不够两个，赛马改成了单个。"
+        width = 3 if len(names) >= 3 and any(word in task.prompt for word in ("三个", "都试试")) else 2
+        return "race", names[:width], None, ""
+    if strategy == "pipeline":
+        return _pipeline(ranked, by_name)
+    if strategy == "single" and task.agent and task.agent in names:
+        return "single", [task.agent], None, ""
+    return "single", names[:1], None, ""
+
+
+def _pipeline(
+    ranked: list[Score],
+    by_name: dict[str, AgentProfile],
+) -> tuple[str, list[str], dict[str, str | None] | None, str]:
+    if not ranked:
+        return "single", [], None, "没有可用的客户端，流水线没能开始。"
+    if len(ranked) == 1:
+        only = ranked[0].name
+        return "single", [only], None, "可用的客户端不够两个，流水线改成了单个。"
+
+    def pick(skill: str, used: set[str], allow_reuse: bool) -> str:
+        pool = list(by_name.values())
+
+        def value(profile: AgentProfile) -> float:
+            return float(profile.skills.get(skill, profile.skills.get("default", 0.5)))
+
+        fresh = [profile for profile in pool if profile.name not in used]
+        source = fresh or (pool if allow_reuse else [])
+        source.sort(key=value, reverse=True)
+        return source[0].name
+
+    used: set[str] = set()
+    plan = pick("plan", used, False)
+    used.add(plan)
+    code = pick("feature", used, False)
+    used.add(code)
+    review = pick("review", used, True)
+    roles = {"plan": plan, "code": code, "review": review}
+    order: list[str] = []
+    for name in (plan, code, review):
+        if name not in order:
+            order.append(name)
+    note = ""
+    if len(by_name) < 3 and review in {plan, code}:
+        note = "客户端不够三个，审查复用了前面的一个。"
+    return "pipeline", order, roles, note

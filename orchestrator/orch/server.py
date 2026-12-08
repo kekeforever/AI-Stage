@@ -42,7 +42,7 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._send(401, {"error": "令牌不对"})
             return
-        if path == "/agents":
+        if path == "/agents" or path == "/clients":
             self._send(200, {"agents": self.server.orchestrator.agents_view()})
             return
         if path == "/tasks":
@@ -73,16 +73,24 @@ class OrchestratorHandler(BaseHTTPRequestHandler):
                 view = self.server.orchestrator.submit(task, background=True)
                 self._send(202, {"task": view})
                 return
+            if path == "/router-key":
+                self.server.orchestrator.set_router_key(str(body.get("api_key") or ""))
+                self._send(200, {"ok": True})
+                return
+            if path == "/router-test":
+                self._send(200, self.server.orchestrator.test_router())
+                return
             task_id, tail = _task_path(path)
             if task_id and tail == "cancel":
                 self._send(200, {"task": self.server.orchestrator.cancel(task_id)})
                 return
-            if task_id and tail == "adopt":
+            if task_id and tail == "feedback":
                 run_id = str(body.get("run_id") or "")
+                vote = str(body.get("vote") or "")
                 if not run_id:
                     self._send(400, {"error": "缺少 run_id"})
                     return
-                self._send(200, {"task": self.server.orchestrator.adopt(task_id, run_id)})
+                self._send(200, {"task": self.server.orchestrator.feedback(task_id, run_id, vote)})
                 return
         except OrchestratorError as exc:
             self._send(exc.status, {"error": exc.message})
@@ -235,22 +243,18 @@ def _task_path(path: str) -> tuple[str | None, str]:
 
 def _task_from_body(body: dict, default_timeout: float) -> Task:
     prompt = str(body.get("prompt") or "").strip()
-    repo = str(body.get("repo") or "").strip()
-    if not prompt or not repo:
-        raise OrchestratorError("需要 prompt 和 repo")
-    attachments = body.get("attachments") or []
-    if not isinstance(attachments, list):
-        raise OrchestratorError("attachments 必须是数组")
+    project = str(body.get("project") or body.get("repo") or "").strip()
+    if not prompt:
+        raise OrchestratorError("需要填写任务")
+    strategy = str(body.get("strategy") or "auto")
+    if strategy not in {"auto", "single", "race", "pipeline"}:
+        raise OrchestratorError("策略只能是 auto、single、race 或 pipeline")
     return Task(
         prompt=prompt,
-        repo=repo,
-        base_ref=str(body.get("base_ref") or "HEAD"),
-        test_cmd=(str(body["test_cmd"]) if body.get("test_cmd") else None),
+        project=project,
         timeout_s=float(body.get("timeout_s") or default_timeout),
-        strategy=str(body.get("strategy") or "auto"),
-        mode=str(body.get("mode") or "auto"),
+        strategy=strategy,
         agent=(str(body["agent"]) if body.get("agent") else None),
-        attachments=[str(item) for item in attachments],
     )
 
 

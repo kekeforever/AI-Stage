@@ -1,30 +1,60 @@
 from __future__ import annotations
 
+import errno
 import json
 import time
 import urllib.error
 import urllib.request
 import uuid
-from pathlib import Path
+from dataclasses import dataclass
 
-from orch.config import AppConfig
-from orch.models import AgentProfile, Health, RunContext, WorkerOutput
-from orch.safety import workspace_allows
-from orch.workers.base import HealthCache
+from orch.config import AppConfig, ClientProfile
+from orch.models import Health, WorkerOutput
 
 
-def gui_config_path(config: AppConfig) -> Path:
-    return config.support_dir / "orchestrator-gui.json"
+def classify_transport(exc: BaseException) -> str:
+    """Split a dead bridge from a timeout or a transient bad response."""
+
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, TimeoutError):
+            return "timeout"
+        number = getattr(reason, "errno", None)
+        text = str(reason).lower()
+        if number in {errno.ECONNREFUSED, 61, 111} or "connection refused" in text or "errno 61" in text or "errno 111" in text:
+            return "refused"
+        if "timed out" in text or "timeout" in text:
+            return "timeout"
+    return "error"
 
 
-def read_gui_file(path: Path) -> dict:
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
+def probe_health(url: str, timeout: float = 1.5, retries: int = 2) -> tuple[str, str]:
+    """GET a health URL. Connection refused returns immediately. Timeout and HTTP 400 are retried."""
+
+    attempts = 1 + max(0, retries)
+    last = "error"
+    for index in range(attempts):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                if response.status == 200:
+                    return "ok", "图形界面服务在应答"
+                last = "transient" if response.status == 400 else "error"
+        except urllib.error.HTTPError as exc:
+            last = "transient" if exc.code == 400 else "error"
+        except Exception as exc:
+            kind = classify_transport(exc)
+            if kind == "refused":
+                return "refused", "AI Stage 的图形界面服务没开"
+            last = "timeout" if kind == "timeout" else "error"
+        if index + 1 < attempts and last in {"transient", "timeout", "error"}:
+            time.sleep(0.05)
+    if last == "transient":
+        return "transient", "图形界面服务暂时返回了无效响应，已重试仍然失败"
+    if last == "timeout":
+        return "timeout", "图形界面服务应答超时，已重试仍然失败"
+    return "error", "图形界面服务没有正常应答"
 
 
 def _request(url: str, payload: dict | None, timeout: float) -> tuple[int, dict]:
@@ -46,78 +76,83 @@ def _request(url: str, payload: dict | None, timeout: float) -> tuple[int, dict]
             parsed = {"error": str(parsed)}
         return exc.code, parsed
     except Exception as exc:
-        return 0, {"error": str(exc)}
+        kind = classify_transport(exc)
+        if kind == "refused":
+            return 0, {"error": "AI Stage 的图形界面服务没开", "kind": "refused"}
+        if kind == "timeout":
+            return 0, {"error": "图形界面服务应答超时", "kind": "timeout"}
+        return 0, {"error": str(exc), "kind": kind}
 
 
-class AntigravityGuiWorker:
-    """Asks AI Stage to paste into the configured Antigravity workspace. One job at a time lives in the app."""
+@dataclass
+class GuiRequest:
+    client_id: str
+    prompt: str
+    project: str
+    timeout_s: float
+    run_id: str
+    profile: dict
+    dry_run: bool = False
 
-    name = "antigravity-gui"
-    kind = "gui"
-    channel = "gui"
 
-    def __init__(self, config: AppConfig, profile: AgentProfile):
+class GuiBridge:
+    def statuses(self) -> dict[str, dict]:
+        return {}
+
+    def run(self, request: GuiRequest, cancel) -> WorkerOutput:
+        raise NotImplementedError
+
+
+class HttpGuiBridge(GuiBridge):
+    def __init__(self, config: AppConfig):
         self.config = config
-        self.profile = profile
-        self._cache = HealthCache(ttl=5)
 
-    def health(self, force: bool = False) -> Health:
-        return self._cache.get(force, self._probe)
-
-    def _probe(self) -> Health:
-        root, reason = self._configured_root()
-        if root is None:
-            return Health(False, reason)
-        code, _body = _request(self._url("/health"), None, timeout=0.4)
+    def statuses(self) -> dict[str, dict]:
+        kind, message = probe_health(self._url("/health"))
+        if kind != "ok":
+            return {"_bridge": {"reachable": False, "kind": kind, "message": message}}
+        code, body = _request(self._url("/gui/clients"), None, timeout=1.5)
         if code != 200:
-            return Health(False, "AI Stage 的图形界面服务没开")
-        return Health(True, "可发到已配置的工作区")
+            return {"_bridge": {"reachable": True, "kind": "error", "message": "读不到客户端状态"}}
+        found: dict[str, dict] = {"_bridge": {"reachable": True, "kind": "ok", "message": message}}
+        for item in body.get("clients") or []:
+            if isinstance(item, dict) and item.get("id"):
+                found[str(item["id"])] = item
+        return found
 
-    def run(self, ctx: RunContext) -> WorkerOutput:
-        root, reason = self._configured_root()
-        if root is None:
-            return WorkerOutput(status="unavailable", error=reason)
-        if not workspace_allows(root, str(ctx.workdir)):
-            return WorkerOutput(
-                status="unavailable",
-                error="隔离目录不在已配置的图形工作区里面。请把工作区设成仓库目录。",
-            )
-        prompt = (
-            "你正在为编排器工作。请只修改这个目录里的文件，不要改目录以外的内容：\n"
-            f"{ctx.workdir}\n\n任务：\n{ctx.prompt}"
-        )
-        job_id = f"job_{ctx.run_id}"
+    def run(self, request: GuiRequest, cancel) -> WorkerOutput:
         code, body = _request(
             self._url("/gui/jobs"),
             {
-                "id": job_id,
-                "agent": "antigravity",
-                "workspace": str(ctx.workdir),
-                "prompt": prompt,
-                "dry_run": False,
-                "timeout_s": ctx.task.timeout_s,
+                "id": request.run_id,
+                "agent": request.client_id,
+                "workspace": request.project,
+                "prompt": request.prompt,
+                "dry_run": request.dry_run,
+                "timeout_s": request.timeout_s,
+                "profile": request.profile,
             },
             timeout=5,
         )
         if code == 0:
-            return WorkerOutput(status="failed", error=body.get("error") or "连不上 AI Stage")
+            kind = str(body.get("kind") or "")
+            if kind == "refused":
+                return WorkerOutput(status="unavailable", error="AI Stage 的图形界面服务没开")
+            return WorkerOutput(status="failed", error=str(body.get("error") or "连不上 AI Stage"))
         if code in {403, 409}:
-            return WorkerOutput(status="unavailable", error=str(body.get("error") or "图形界面未启用"))
+            return WorkerOutput(status="unavailable", error=str(body.get("error") or "还没允许发送"))
         if code >= 400:
             return WorkerOutput(status="failed", error=str(body.get("error") or "图形任务被拒绝"))
-        ctx.emit("已交给 AI Stage，等待 Antigravity")
-        deadline = time.time() + ctx.task.timeout_s + 20
+        deadline = time.time() + request.timeout_s + 20
         while time.time() < deadline:
-            if ctx.cancel.is_set():
-                _request(self._url(f"/gui/jobs/{job_id}/cancel"), {}, timeout=2)
+            if cancel.is_set():
+                _request(self._url(f"/gui/jobs/{request.run_id}/cancel"), {}, timeout=2)
                 return WorkerOutput(status="cancelled", error="已取消")
-            status_code, snap = _request(self._url(f"/gui/jobs/{job_id}"), None, timeout=3)
+            status_code, snap = _request(self._url(f"/gui/jobs/{request.run_id}"), None, timeout=3)
             if status_code == 0:
-                time.sleep(1)
+                time.sleep(0.4)
                 continue
             state = str(snap.get("state") or "")
-            if snap.get("progress"):
-                ctx.emit(str(snap["progress"])[:180])
             if state in {"finished", "failed", "disabled", "timeout", "cancelled"}:
                 mapped = {
                     "finished": "ok",
@@ -126,60 +161,56 @@ class AntigravityGuiWorker:
                     "timeout": "timeout",
                     "cancelled": "cancelled",
                 }[state]
-                return WorkerOutput(
-                    status=mapped,
-                    summary=str(snap.get("summary") or ""),
-                    error=None if mapped == "ok" else str(snap.get("error") or snap.get("summary") or state),
-                    log=json.dumps(snap, ensure_ascii=False),
-                )
-            time.sleep(1)
+                summary = str(snap.get("summary") or "")
+                error = None if mapped == "ok" else str(snap.get("error") or summary or state)
+                return WorkerOutput(status=mapped, summary=summary, error=error, log=json.dumps(snap, ensure_ascii=False))
+            time.sleep(0.6)
         return WorkerOutput(status="timeout", error="等待图形界面结果超时")
-
-    def _configured_root(self) -> tuple[str | None, str]:
-        data = read_gui_file(gui_config_path(self.config))
-        if not data.get("enabled"):
-            return None, "图形界面发送还没打开。在 AI Stage 的任务面板里填写工作区并允许发送。"
-        target = ((data.get("targets") or {}).get("antigravity") or {})
-        workspace = str(target.get("workspace") or "").strip()
-        if not workspace:
-            return None, "还没配置 Antigravity 的目标工作区"
-        if not Path(workspace).expanduser().is_dir():
-            return None, "Antigravity 目标工作区不存在"
-        return workspace, ""
 
     def _url(self, path: str) -> str:
         return f"http://{self.config.gui_host}:{self.config.gui_port}{path}"
 
 
-class MiniMaxGuiWorker:
-    """Placeholder. The Swift side can already locate the input; sending is the next adapter."""
-
-    name = "minimax-gui"
-    kind = "gui"
-    channel = "gui"
-
-    def __init__(self, config: AppConfig, profile: AgentProfile):
-        self.config = config
-        self.profile = profile
-
-    def health(self, force: bool = False) -> Health:
-        del force
-        return Health(False, "MiniMax 只能走图形界面，发送留到下一版")
-
-    def run(self, ctx: RunContext) -> WorkerOutput:
-        del ctx
-        return WorkerOutput(status="unavailable", error="MiniMax 的图形发送还没做")
+def health_for(client: ClientProfile, statuses: dict[str, dict]) -> Health:
+    bridge = statuses.get("_bridge") or {}
+    if bridge and not bridge.get("reachable", True):
+        kind = str(bridge.get("kind") or "")
+        if kind == "refused":
+            return Health(False, "AI Stage 的图形界面服务没开")
+        if kind == "timeout":
+            return Health(False, "图形界面服务应答超时，已重试仍然失败")
+        if kind == "transient":
+            return Health(False, "图形界面服务暂时返回了无效响应，已重试仍然失败")
+        return Health(False, str(bridge.get("message") or "图形界面服务没开"))
+    info = statuses.get(client.id) or {}
+    if info:
+        if not info.get("installed", True):
+            return Health(False, "未安装")
+        if info.get("trusted") is False:
+            return Health(False, "未授权")
+        if not info.get("allow_send", False):
+            return Health(False, "还没允许发送")
+        if info.get("running"):
+            return Health(True, "运行中")
+        return Health(True, "就绪")
+    if not client.enabled:
+        return Health(False, client.disabled_reason or "已停用")
+    return Health(False, "还没允许发送" if not client.allow_send else "未连接")
 
 
 def gui_dry_run(config: AppConfig, agent: str, timeout: float = 45) -> dict:
-    """Ask the running AI Stage app to locate an input. Nothing is pasted or sent."""
-
-    if agent not in {"antigravity", "minimax"}:
-        return {"state": "failed", "error": "试运行只支持 antigravity 或 minimax", "progress": ""}
+    known = {item.id for item in config.clients}
+    if agent not in known:
+        return {"state": "failed", "error": "没有这个客户端", "progress": ""}
+    kind, message = probe_health(f"http://{config.gui_host}:{config.gui_port}/health")
+    if kind == "refused":
+        return {"state": "failed", "error": message, "progress": ""}
+    if kind != "ok":
+        return {"state": "failed", "error": message, "progress": ""}
+    client = config.client(agent)
     job_id = f"dry_{uuid.uuid4().hex[:12]}"
-    base = f"http://{config.gui_host}:{config.gui_port}"
     code, body = _request(
-        f"{base}/gui/jobs",
+        f"http://{config.gui_host}:{config.gui_port}/gui/jobs",
         {
             "id": job_id,
             "agent": agent,
@@ -187,21 +218,20 @@ def gui_dry_run(config: AppConfig, agent: str, timeout: float = 45) -> dict:
             "prompt": "",
             "dry_run": True,
             "timeout_s": 30,
+            "profile": client.raw if client else {},
         },
         timeout=5,
     )
     if code == 0:
-        # 连不上时 urllib 的原文是英文的 <urlopen error ...>，换成能看懂的说明。
         detail = str(body.get("error") or "")
-        message = "AI Stage 的图形界面服务没开（127.0.0.1:%d 连不上）。请先启动带调度功能的新版 AI Stage。" % config.gui_port
-        if detail and "Connection refused" not in detail:
-            message += f"（{detail}）"
-        return {"state": "failed", "error": message, "progress": ""}
+        if body.get("kind") == "refused" or "Connection refused" in detail:
+            return {"state": "failed", "error": "AI Stage 的图形界面服务没开", "progress": ""}
+        return {"state": "failed", "error": detail or "连不上 AI Stage", "progress": ""}
     if code >= 400:
         return {"state": "failed", "error": str(body.get("error") or "试运行被拒绝"), "progress": ""}
     deadline = time.time() + timeout
     while time.time() < deadline:
-        status, snap = _request(f"{base}/gui/jobs/{job_id}", None, timeout=3)
+        status, snap = _request(f"http://{config.gui_host}:{config.gui_port}/gui/jobs/{job_id}", None, timeout=3)
         if status == 0:
             time.sleep(0.4)
             continue

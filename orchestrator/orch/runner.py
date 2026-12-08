@@ -1,25 +1,19 @@
 from __future__ import annotations
 
-import tempfile
+import os
 import threading
 import time
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from orch.bandit import Bandit
-from orch.classifier import HybridClassifier, LLMClassifier, RulesClassifier
 from orch.config import AppConfig
+from orch.deepseek import complete_chat, parse_router_json
 from orch.events import EventHub
-from orch.judge import judge
-from orch.models import Health, RunContext, Task, TaskTags, new_id
-from orch.process import ProcessTracker, run_logged
+from orch.models import Health, RunContext, Task, new_id
 from orch.redact import redact
-from orch.router import RouteDecision, format_local, route
+from orch.router import RouteDecision, route
 from orch.store import Store, now_iso
-from orch.workers import build_workers
-from orch.worktree import Worktree, WorktreeError, WorktreeManager
-
-_ADOPTABLE_ROLES = {"single", "race", "code"}
-_RETRYABLE = {"timeout", "failed"}
+from orch.workers.gui import GuiBridge, GuiRequest, HttpGuiBridge, health_for
 
 
 class OrchestratorError(Exception):
@@ -29,328 +23,244 @@ class OrchestratorError(Exception):
         self.status = status
 
 
+def build_prompt(task: Task, stage: str = "") -> str:
+    parts: list[str] = []
+    project = task.project.strip()
+    if project:
+        parts.append(f"项目目录（供参考；如果这个客户端能选工作区，就在这个目录里工作）：\n{project}")
+    if stage.strip():
+        parts.append(stage.strip())
+    parts.append(f"任务：\n{task.prompt.strip()}")
+    return "\n\n".join(parts)
+
+
 class Orchestrator:
-    def __init__(self, config: AppConfig, store: Store, workers: list, classifier: HybridClassifier | None = None):
+    def __init__(self, config: AppConfig, store: Store, bridge: GuiBridge | None = None):
         self.config = config
         self.store = store
-        self.workers = {worker.name: worker for worker in workers}
-        self.classifier = classifier or HybridClassifier(RulesClassifier())
+        self.bridge = bridge or HttpGuiBridge(config)
         self.bandit = Bandit(store)
-        self.worktrees = WorktreeManager()
         self.hub = EventHub()
+        self._router_key = ""
+        self._cancel: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
-        self._active: dict[str, int] = {}
-        self._events: dict[str, list[threading.Event]] = {}
-        self._trackers: dict[str, list[ProcessTracker]] = {}
-        self._cancel_requested: set[str] = set()
 
     @classmethod
     def from_config(cls, config: AppConfig) -> Orchestrator:
-        config.support_dir.mkdir(parents=True, exist_ok=True)
-        workers = build_workers(config)
-        classifier = HybridClassifier(RulesClassifier())
-        if config.classifier_mode == "llm":
-            classifier = HybridClassifier(RulesClassifier(), LLMClassifier(lambda prompt: _complete_cheap(workers, prompt)))
-        store = Store(config.support_dir / "orchestrator.sqlite")
-        return cls(config, store, workers, classifier)
+        return cls(config, Store(config.support_dir / "history.sqlite"))
 
-    def submit(self, task: Task, background: bool = True) -> dict:
-        self._prepare(task)
+    def set_router_key(self, key: str) -> None:
+        self._router_key = (key or "").strip()
+
+    def router_key(self) -> str:
+        if self._router_key:
+            return self._router_key
+        return (
+            os.environ.get("AI_STAGE_DEEPSEEK_API_KEY", "").strip()
+            or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        )
+
+    def submit(self, task: Task, background: bool = False) -> dict:
         self.store.create_task(task)
+        with self._lock:
+            self._cancel[task.id] = threading.Event()
         if background:
-            threading.Thread(target=self._execute_safe, args=(task,), daemon=True).start()
+            threading.Thread(target=self._execute, args=(task,), name=f"orch-{task.id}", daemon=True).start()
             return self.store.task_view(task.id)
-        self._execute_safe(task)
+        self._execute(task)
         return self.store.task_view(task.id)
 
     def decide_only(self, task: Task) -> dict:
-        self._prepare(task)
-        self.store.create_task(task)
         decision = self._route(task)
-        self.store.save_decision(task.id, decision.to_dict(), status="decided")
-        self.emit(task.id, "routing", decision.explanation)
-        return self.store.task_view(task.id)
+        view = {"id": task.id, "status": "decided", "prompt": task.prompt, "project": task.project, "runs": []}
+        view.update(decision.to_dict())
+        return view
 
     def cancel(self, task_id: str) -> dict:
-        if self.store.task_row(task_id) is None:
-            raise OrchestratorError("找不到这个任务", 404)
         with self._lock:
-            self._cancel_requested.add(task_id)
-            events = list(self._events.get(task_id, []))
-            trackers = list(self._trackers.get(task_id, []))
-        for event in events:
+            event = self._cancel.get(task_id)
+        if event is not None:
             event.set()
-        for tracker in trackers:
-            tracker.kill_all()
-        self.emit(task_id, "progress", "正在取消")
+        self.store.set_task_status(task_id, "cancelled", error="已取消")
+        self.emit(task_id, "task_finished", "已取消")
         return self.store.task_view(task_id)
 
-    def adopt(self, task_id: str, run_id: str) -> dict:
-        try:
-            view = self.store.task_view(task_id)
-        except KeyError as exc:
-            raise OrchestratorError("找不到这个任务", 404) from exc
+    def feedback(self, task_id: str, run_id: str, vote: str) -> dict:
+        if vote not in {"up", "down"}:
+            raise OrchestratorError("vote 只能是 up 或 down")
         run = self.store.run_row(run_id)
         if run is None or run["task_id"] != task_id:
-            raise OrchestratorError("找不到这次运行", 404)
-        if not run.get("worktree") or not run.get("branch") or not run.get("base_sha"):
-            raise OrchestratorError("这次运行没有可合并的隔离目录")
-        if view.get("adopted_run_id"):
-            raise OrchestratorError("这个任务已经采纳过了，不能重复采纳")
-        worktree = Worktree(Path(run["worktree"]), run["branch"], run["base_sha"], run["agent"])
-        outcome = self.worktrees.adopt(Path(view["repo"]), worktree)
-        if not outcome.ok:
-            raise OrchestratorError(outcome.message)
-        tags = TaskTags.from_dict(view.get("tags"))
-        self.bandit.update(run["agent"], tags.type, True)
-        self.store.mark_adopted(task_id, run_id)
-        self._discard_task_worktrees(Path(view["repo"]), task_id)
-        self.emit(task_id, "adopted", f"已采纳 {run.get('display_name') or run['agent']}")
+            raise OrchestratorError("找不到这次运行", status=404)
+        task = self.store.task_row(task_id)
+        decision = {}
+        if task and task.get("decision_json"):
+            import json
+            decision = json.loads(task["decision_json"])
+        tags = (decision.get("tags") or {}).get("type") or "other"
+        self.bandit.update(run["agent"], str(tags), vote == "up")
+        usage = dict(run.get("usage") or {})
+        usage["vote"] = vote
+        self.store.update_run(run_id, usage=usage)
+        self.emit(task_id, "feedback", "已记下" + ("好评" if vote == "up" else "差评"), run_id=run_id)
         return self.store.task_view(task_id)
 
+    def test_router(self) -> dict:
+        key = self.router_key()
+        if not key:
+            return {"ok": False, "error": "还没有填写 DeepSeek 密钥"}
+        try:
+            complete_chat(key, [{"role": "user", "content": "只回复 ok"}], timeout=15)
+        except Exception as exc:
+            return {"ok": False, "error": redact(str(exc))[:200]}
+        return {"ok": True, "message": "已连上 DeepSeek"}
+
     def agents_view(self) -> list[dict]:
-        now = time.time()
-        rows = []
-        for profile in self.config.profiles:
-            worker = self.workers.get(profile.name)
-            if worker is None:
-                state = Health(False, "没有适配器")
-            else:
-                state = worker.health(force=False)
-            until = self.store.cooldown_until(profile.name)
-            cooling = until > now
-            reason = state.reason
-            if cooling:
-                when = f"额度冷却中，到 {format_local(until)}"
-                reason = when if state.ok else f"{state.reason}；{when}"
-            rows.append(
+        statuses = self._statuses()
+        bridge = statuses.get("_bridge") or {}
+        view = []
+        for client in self.config.clients:
+            health = health_for(client, statuses if bridge else {client.id: {"allow_send": client.allow_send, "installed": True, "trusted": True}})
+            if not bridge:
+                health = Health(False, "AI Stage 的图形界面服务没开")
+            cooled = self.store.cooldown_until(client.id) if hasattr(self.store, "cooldown_until") else 0
+            status = _status_label(client, health, bridge, cooled)
+            view.append(
                 {
-                    "name": profile.name,
-                    "display_name": profile.display_name,
-                    "kind": profile.kind,
-                    "channel": profile.channel,
-                    "available": bool(state.ok and profile.implemented and not cooling),
-                    "reason": reason,
-                    "cooldown_until": format_local(until) if cooling else None,
+                    "name": client.id,
+                    "id": client.id,
+                    "display_name": client.display_name,
+                    "bundle_id": client.bundle_id,
+                    "app_path": client.app_path,
+                    "available": health.ok and status == "就绪",
+                    "reason": health.reason,
+                    "status": status,
+                    "allow_send": bool((statuses.get(client.id) or {}).get("allow_send", False)),
+                    "enabled": client.enabled,
+                    "disabled_reason": client.disabled_reason,
+                    "profile": client.raw,
                 }
             )
-        return rows
+        return view
 
-    def gc(self, repo: Path | None = None, apply: bool = False) -> dict:
-        """Preview or delete worktrees this history positively knows are disposable.
-
-        Anything on disk that this support directory does not record is kept and reported.
-        `apply` is false by default so a plain `orch gc` cannot delete a race that is
-        still waiting to be adopted in another history database.
-        """
-
-        repos: set[Path] = set()
-        if repo is not None:
-            repos.add(repo.expanduser().resolve())
-        disposable: list[tuple[Path, Worktree]] = []
-        known_paths: set[tuple[str, str]] = set()
-        known_branches: set[tuple[str, str]] = set()
-        for run in self.store.all_runs():
-            task = self.store.task_row(run["task_id"])
-            run_repo = Path(task["repo"]).resolve() if task and task.get("repo") else None
-            path = run.get("worktree")
-            branch = run.get("branch")
-            if run_repo is None or not path or not branch:
-                continue
-            repos.add(run_repo)
-            resolved = str(Path(path).resolve())
-            known_paths.add((str(run_repo), resolved))
-            known_branches.add((str(run_repo), branch))
-            if _keep_for_adoption(task, run):
-                continue
-            disposable.append(
-                (
-                    run_repo,
-                    Worktree(Path(path), branch, run.get("base_sha") or "", run.get("agent") or ""),
-                )
-            )
-
-        would_remove = [str(item.path) for _repo, item in disposable]
-        would_remove.extend(item.branch for _repo, item in disposable)
-        kept_unknown: list[str] = []
-        for item in repos:
-            worktrees, branches = self.worktrees.list_managed(item)
-            repo_key = str(item)
-            for path, branch in worktrees:
-                if (repo_key, str(path)) not in known_paths:
-                    kept_unknown.append(str(path))
-                    if branch and (repo_key, branch) not in known_branches:
-                        kept_unknown.append(branch)
-            for branch in branches:
-                if (repo_key, branch) not in known_branches:
-                    kept_unknown.append(branch)
-
-        removed: list[str] = []
-        if apply:
-            for run_repo, worktree in disposable:
-                self.worktrees.remove(run_repo, worktree)
-                removed.append(str(worktree.path))
-                removed.append(worktree.branch)
-        return {
-            "dry_run": not apply,
-            "would_remove": _unique(would_remove),
-            "removed": _unique(removed),
-            "kept_unknown": _unique(kept_unknown),
-        }
-
-    def emit(self, task_id: str, kind: str, message: str, run_id: str | None = None) -> None:
-        event = self.store.add_event(task_id, kind, message, run_id=run_id)
-        self.hub.publish(task_id, event)
-
-    def _prepare(self, task: Task) -> None:
-        if task.strategy not in {"auto", "single", "race", "pipeline"}:
-            raise OrchestratorError("策略只能是 auto、single、race 或 pipeline")
-        if task.mode not in {"auto", "cli", "gui"}:
-            raise OrchestratorError("模式只能是 auto、cli 或 gui")
-        if not task.prompt.strip():
-            raise OrchestratorError("任务内容是空的")
-        repo = task.repo_path()
-        task.repo = str(repo)
-        if task.timeout_s <= 0:
-            task.timeout_s = self.config.timeout_s
-
-    def _execute_safe(self, task: Task) -> None:
+    def _statuses(self) -> dict:
         try:
-            self._execute(task)
-        except Exception as exc:
-            self.store.set_task_status(task.id, "failed", error=f"内部错误：{exc}")
-            self.emit(task.id, "task_finished", f"内部错误：{exc}")
+            return self.bridge.statuses()
+        except Exception:
+            return {"_bridge": {"reachable": False, "kind": "error", "message": "图形界面服务没开"}}
+
+    def _route(self, task: Task) -> RouteDecision:
+        statuses = self._statuses()
+        health = {client.id: health_for(client, statuses) for client in self.config.clients}
+        return route(
+            task,
+            self.config.profiles,
+            health,
+            self.bandit,
+            self.config.weights,
+            api_key=self.router_key(),
+            explore=self.config.explore,
+            disabled_reasons={client.id: client.disabled_reason for client in self.config.clients},
+        )
 
     def _execute(self, task: Task) -> None:
-        self.store.set_task_status(task.id, "running")
-        decision = self._route(task)
-        self.store.save_decision(task.id, decision.to_dict(), status="running")
-        self.emit(task.id, "routing", decision.explanation)
-        if not decision.chosen:
-            self.store.set_task_status(task.id, "failed", error="没有可用的智能体")
-            self.emit(task.id, "task_finished", "没有可用的智能体")
-            return
-        if decision.strategy == "race":
-            self._race(task, decision)
-        elif decision.strategy == "pipeline":
-            self._pipeline(task, decision)
-        else:
-            self._single(task, decision)
+        try:
+            decision = self._route(task)
+            self.store.save_decision(task.id, decision.to_dict(), status="running")
+            self.emit(task.id, "routed", decision.explanation)
+            if not decision.chosen:
+                self.store.set_task_status(task.id, "failed", error=decision.explanation or "没有可以派发的客户端")
+                self.emit(task.id, "task_finished", decision.explanation or "失败")
+                return
+            if decision.strategy == "pipeline" and decision.roles:
+                self._pipeline(task, decision)
+            elif decision.strategy == "race" and len(decision.chosen) >= 2:
+                self._race(task, decision)
+            else:
+                self._single(task, decision)
+        except Exception as exc:
+            self.store.set_task_status(task.id, "failed", error=redact(str(exc))[:300])
+            self.emit(task.id, "task_finished", "失败")
+        finally:
+            with self._lock:
+                self._cancel.pop(task.id, None)
 
     def _single(self, task: Task, decision: RouteDecision) -> None:
-        for agent in decision.chosen + decision.fallback:
-            if self._cancelled(task.id):
-                self._close(task, cancelled=True)
-                return
-            status = self._attempt(task, decision, agent, role="single", prompt=task.prompt, retry=True)
-            if status == "ok":
-                self._close(task)
-                return
-            if status == "cancelled":
-                self._close(task, cancelled=True)
-                return
-        self._close(task)
+        agent = decision.chosen[0]
+        output = self._one(task, agent, "single", build_prompt(task))
+        status = "finished" if output == "ok" else ("cancelled" if output == "cancelled" else "failed")
+        error = None if status == "finished" else _error_for(self.store, task.id)
+        self.store.set_task_status(task.id, status, error=error, winner=self._run_id(task.id, agent) if status == "finished" else None)
+        self.emit(task.id, "task_finished", "完成" if status == "finished" else (error or "失败"))
 
     def _race(self, task: Task, decision: RouteDecision) -> None:
-        statuses: dict[str, str] = {}
-
-        def body(agent: str) -> None:
-            statuses[agent] = self._attempt(task, decision, agent, role="race", prompt=task.prompt, retry=False)
-
-        threads = [threading.Thread(target=body, args=(agent,), daemon=True) for agent in decision.chosen]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        prompt = build_prompt(task)
+        results: dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=len(decision.chosen)) as pool:
+            futures = {
+                pool.submit(self._one, task, agent, "race", prompt): agent
+                for agent in decision.chosen
+            }
+            for future in as_completed(futures):
+                results[futures[future]] = future.result()
         if self._cancelled(task.id):
-            self._close(task, cancelled=True)
+            self.store.set_task_status(task.id, "cancelled", error="已取消")
+            self.emit(task.id, "task_finished", "已取消")
             return
-        if any(status == "ok" for status in statuses.values()):
-            self._close(task)
-            return
-        for agent in decision.fallback:
-            if self._cancelled(task.id):
-                break
-            if self._attempt(task, decision, agent, role="single", prompt=task.prompt, retry=True) == "ok":
-                break
-        self._close(task)
+        ok = [agent for agent, status in results.items() if status == "ok"]
+        winner = self._judge(task, ok) if len(ok) >= 2 else (ok[0] if ok else None)
+        status = "finished" if ok else "failed"
+        self.store.set_task_status(
+            task.id,
+            status,
+            error=None if ok else "没有客户端成功完成",
+            winner=self._run_id(task.id, winner, "race") if winner else None,
+        )
+        self.emit(task.id, "task_finished", "完成" if ok else "失败")
 
     def _pipeline(self, task: Task, decision: RouteDecision) -> None:
         roles = decision.roles or {}
-        planner = roles.get("plan")
-        coder = roles.get("code")
-        reviewer = roles.get("review")
-        plan_summary = ""
-        if planner:
-            status = self._attempt(
-                task,
-                decision,
-                planner,
-                role="plan",
-                prompt="只写实现方案，不要修改文件。\n\n" + task.prompt,
-                retry=False,
-            )
-            if self._cancelled(task.id):
-                self._close(task, cancelled=True)
-                return
-            if status == "ok":
-                plan_summary = self._latest_summary(task.id, "plan")
-            else:
-                self.emit(task.id, "progress", "方案阶段没有完成，实现阶段改用原始任务")
-        if self._cancelled(task.id):
-            self._close(task, cancelled=True)
+        plan_id = roles.get("plan") or decision.chosen[0]
+        code_id = roles.get("code") or decision.chosen[0]
+        review_id = roles.get("review") or decision.chosen[-1]
+        plan_status = self._one(task, plan_id, "plan", build_prompt(task, "这一步只写方案，不要假装已经改完。"))
+        if plan_status != "ok" or self._cancelled(task.id):
+            self._close_partial(task, plan_status)
             return
-        code_prompt = task.prompt
-        if plan_summary:
-            code_prompt += "\n\n实现方案：\n" + plan_summary[:8000]
-        code_status = "failed"
-        if coder:
-            code_status = self._attempt(task, decision, coder, role="code", prompt=code_prompt, retry=True)
-        if code_status != "ok":
-            for agent in decision.fallback:
-                if self._cancelled(task.id):
-                    break
-                code_status = self._attempt(task, decision, agent, role="code", prompt=code_prompt, retry=True)
-                if code_status == "ok":
-                    break
-        if code_status == "ok" and reviewer and not self._cancelled(task.id):
-            diff = self._latest_diff(task.id, "code")
-            self._attempt(
-                task,
-                decision,
-                reviewer,
-                role="review",
-                prompt="审查下面的 diff，只给简短意见，不要改文件。\n\n" + diff[:8000],
-                retry=False,
-            )
-        self._close(task)
+        plan_text = self._summary(task.id, plan_id, "plan")
+        code_status = self._one(
+            task,
+            code_id,
+            "code",
+            build_prompt(task, f"按下面的方案完成任务。\n\n方案：\n{plan_text}"),
+        )
+        if code_status != "ok" or self._cancelled(task.id):
+            self._close_partial(task, code_status)
+            return
+        code_text = self._summary(task.id, code_id, "code")
+        review_status = self._one(
+            task,
+            review_id,
+            "review",
+            build_prompt(task, f"审查下面的结果，指出问题。\n\n结果：\n{code_text}"),
+        )
+        status = "finished" if review_status == "ok" else ("cancelled" if review_status == "cancelled" else "failed")
+        self.store.set_task_status(task.id, status, error=None if status == "finished" else _error_for(self.store, task.id))
+        self.emit(task.id, "task_finished", "完成" if status == "finished" else "失败")
 
-    def _attempt(
-        self,
-        task: Task,
-        decision: RouteDecision,
-        agent: str,
-        role: str,
-        prompt: str,
-        retry: bool,
-    ) -> str:
-        profile = self.config.profile(agent)
-        worker = self.workers.get(agent)
-        display = profile.display_name if profile else agent
-        if worker is None:
-            self.emit(task.id, "progress", f"{display} 没有适配器")
-            return "unavailable"
-        state = worker.health(force=True)
-        if not state.ok:
-            self.emit(task.id, "progress", f"{display} 不可用：{state.reason}")
-            return "unavailable"
-        try:
-            slot = role if role in {"plan", "code", "review"} else None
-            worktree = self.worktrees.create(task.repo_path(), task.id, agent, task.base_ref, slot=slot)
-        except WorktreeError as exc:
-            self.emit(task.id, "progress", exc.message)
-            return "failed"
-        run_id = new_id("run")
+    def _close_partial(self, task: Task, status: str) -> None:
+        if self._cancelled(task.id) or status == "cancelled":
+            self.store.set_task_status(task.id, "cancelled", error="已取消")
+            self.emit(task.id, "task_finished", "已取消")
+            return
+        self.store.set_task_status(task.id, "failed", error=_error_for(self.store, task.id) or "流水线中断")
+        self.emit(task.id, "task_finished", "失败")
+
+    def _one(self, task: Task, agent: str, role: str, prompt: str) -> str:
+        if self._cancelled(task.id):
+            return "cancelled"
+        client = self.config.client(agent)
+        run_id = self._run_id(task.id, agent, role)
+        display = client.display_name if client else agent
         self.store.create_run(
             {
                 "id": run_id,
@@ -359,277 +269,130 @@ class Orchestrator:
                 "display_name": display,
                 "role": role,
                 "status": "running",
-                "progress": "正在运行",
-                "worktree": str(worktree.path),
-                "branch": worktree.branch,
-                "base_sha": worktree.base_sha,
-                "route_score": decision.score_of(agent),
-                "adoptable": role in _ADOPTABLE_ROLES,
+                "progress": "正在打开新对话",
+                "usage": {"bundle_id": client.bundle_id if client else ""},
                 "started_at": now_iso(),
             }
         )
         self.emit(task.id, "run_started", f"{display} 开始", run_id=run_id)
-        ctx = self._context(task, worktree.path, run_id, prompt)
-        self._register(task.id, ctx)
-        self._inc(agent)
-        try:
-            output = worker.run(ctx)
-            if output.status in _RETRYABLE and retry and not ctx.cancel.is_set():
-                self.store.update_run(run_id, progress="失败后重试一次")
-                self.emit(task.id, "progress", f"{display} 失败，重试一次", run_id=run_id)
-                output = worker.run(ctx)
-            if output.status == "quota":
-                self.store.set_cooldown(agent, time.time() + self.config.quota_cooldown_s, "quota")
-            if (ctx.cancel.is_set() or self._cancelled(task.id)) and output.status != "ok":
-                output.status = "cancelled"
-                output.error = output.error or "已取消"
-            collected = self.worktrees.collect(worktree)
-            tests = (
-                self._run_tests(task, worktree.path)
-                if output.status in {"ok", "failed"}
-                else {"ran": False, "passed": None, "exit_code": None, "output": ""}
-            )
-            if tests.get("ran"):
-                self.bandit.update(agent, decision.tags.type, bool(tests.get("passed")))
-            log_path = self._write_log(ctx, output.log)
-            adoptable = _run_is_adoptable(role, output.status, collected.files)
-            self.store.update_run(
-                run_id,
-                status=output.status,
-                progress=_progress_label(output.status),
-                summary=output.summary,
-                error=output.error,
-                diff_stats=collected.as_stats(),
-                diff_preview=collected.preview[:12000],
-                tests=tests,
-                usage=output.usage,
-                log_path=str(log_path),
-                finished_at=now_iso(),
-                adoptable=adoptable,
-            )
-            if not adoptable:
-                self._discard_worktree(task.repo_path(), worktree, run_id)
-            self.emit(task.id, "run_finished", f"{display}：{_progress_label(output.status)}", run_id=run_id)
-            return output.status
-        except Exception as exc:
-            self.store.update_run(
-                run_id,
-                status="failed",
-                progress="失败",
-                error=str(exc),
-                finished_at=now_iso(),
-                adoptable=False,
-            )
-            self._discard_worktree(task.repo_path(), worktree, run_id)
-            self.emit(task.id, "run_finished", f"{display} 出错：{exc}", run_id=run_id)
-            return "failed"
-        finally:
-            self._dec(agent)
-
-    def _close(self, task: Task, cancelled: bool = False) -> None:
-        if cancelled or self._cancelled(task.id):
-            self._discard_task_worktrees(task.repo_path(), task.id)
-            self.store.set_task_status(task.id, "cancelled", error="已取消")
-            self.emit(task.id, "task_finished", "已取消")
-            return
-        runs = self.store.runs_for(task.id)
-        winner = judge([run for run in runs if run.get("adoptable")]) or judge(runs)
-        status, error = _task_outcome(runs)
-        self.store.set_task_status(task.id, status, error=error, winner=winner)
-        self.emit(task.id, "task_finished", "完成" if status == "finished" else (error or "失败"))
-
-    def _discard_worktree(self, repo: Path, worktree: Worktree, run_id: str) -> None:
-        try:
-            self.worktrees.remove(repo, worktree)
-        except Exception:
-            return
-        self.store.update_run(run_id, adoptable=False)
-
-    def _discard_task_worktrees(self, repo: Path, task_id: str) -> None:
-        for run in self.store.runs_for(task_id):
-            path = run.get("worktree")
-            branch = run.get("branch")
-            if not path or not branch:
-                continue
-            self._discard_worktree(
-                repo,
-                Worktree(Path(path), branch, run.get("base_sha") or "", run.get("agent") or ""),
-                run["id"],
-            )
-
-    def _run_tests(self, task: Task, workdir: Path) -> dict:
-        if not task.test_cmd:
-            return {"ran": False, "passed": None, "exit_code": None, "output": ""}
-        self.emit(task.id, "progress", "正在跑测试")
-        result = run_logged(["bash", "-lc", task.test_cmd], cwd=workdir, timeout=self.config.test_timeout_s)
-        passed = result.exit_code == 0 and not result.timed_out and not result.cancelled
-        return {
-            "ran": True,
-            "passed": passed,
-            "exit_code": result.exit_code,
-            "output": redact(result.combined)[:8000],
-        }
-
-    def _route(self, task: Task) -> RouteDecision:
-        health = {name: worker.health(force=True) for name, worker in self.workers.items()}
-        tags = self.classifier.classify(task)
-        return route(
-            task,
-            self.config.profiles,
-            health,
-            self.bandit,
-            tags,
-            self.config.weights,
-            self._queue_depth,
-            self.store.cooldown_until,
-            time.time(),
-            self.config.explore,
-        )
-
-    def _context(self, task: Task, workdir: Path, run_id: str, prompt: str) -> RunContext:
-        log_dir = self.config.support_dir / "logs" / task.id / run_id
-        log_dir.mkdir(parents=True, exist_ok=True)
-        cancel = threading.Event()
-        tracker = ProcessTracker()
-        ctx = RunContext(
-            task=task,
-            workdir=workdir,
-            run_id=run_id,
+        started = time.monotonic()
+        request = GuiRequest(
+            client_id=agent,
             prompt=prompt,
-            log_dir=log_dir,
-            cancel=cancel,
-            tracker=tracker,
-            emit=lambda message: self.emit(task.id, "progress", message, run_id=run_id),
+            project=task.project.strip(),
+            timeout_s=task.timeout_s,
+            run_id=run_id,
+            profile=client.raw if client else {},
         )
-        return ctx
-
-    def _register(self, task_id: str, ctx: RunContext) -> None:
         with self._lock:
-            self._events.setdefault(task_id, []).append(ctx.cancel)
-            if ctx.tracker is not None:
-                self._trackers.setdefault(task_id, []).append(ctx.tracker)
+            cancel = self._cancel.get(task.id) or threading.Event()
+        ctx = RunContext(task=task, workdir=task.repo_path(), run_id=run_id, prompt=prompt, log_dir=self.config.support_dir / "logs")
+        ctx.cancel = cancel
+        try:
+            output = self.bridge.run(request, cancel)
+        except Exception as exc:
+            output_status = "failed"
+            self.store.update_run(run_id, status="failed", error=redact(str(exc))[:300], finished_at=now_iso())
+            self.emit(task.id, "run_finished", f"{display} 出错", run_id=run_id)
+            return output_status
+        elapsed = int((time.monotonic() - started) * 1000)
+        usage = {"bundle_id": client.bundle_id if client else "", "duration_ms": elapsed}
+        self.store.update_run(
+            run_id,
+            status=output.status,
+            progress="完成" if output.status == "ok" else (output.error or output.status),
+            summary=output.summary,
+            error=output.error,
+            usage=usage,
+            finished_at=now_iso(),
+        )
+        self.emit(task.id, "run_finished", f"{display}：{output.status}", run_id=run_id)
+        return output.status
+
+    def _judge(self, task: Task, agents: list[str]) -> str | None:
+        if not agents:
+            return None
+        key = self.router_key()
+        if not key or len(agents) < 2:
+            return agents[0]
+        replies = []
+        for agent in agents:
+            replies.append({"id": agent, "text": self._summary(task.id, agent)[:4000]})
+        try:
+            raw = complete_chat(
+                key,
+                [
+                    {"role": "system", "content": "比较这些回复，只返回 JSON：{\"winner\":\"客户端 id\",\"reason\":\"一句中文\"}"},
+                    {"role": "user", "content": f"任务：{task.prompt}\n回复：{replies}"},
+                ],
+                timeout=20,
+            )
+            parsed = parse_router_json(raw)
+            winner = str(parsed.get("winner") or "")
+            if winner in agents:
+                tags = classify_type(task.prompt)
+                self.bandit.update(winner, tags, True)
+                for agent in agents:
+                    if agent != winner:
+                        self.bandit.update(agent, tags, False)
+                self.emit(task.id, "judged", str(parsed.get("reason") or "已评出更好的回复"))
+                return winner
+        except Exception:
+            return agents[0]
+        return agents[0]
+
+    def _summary(self, task_id: str, agent: str, role: str | None = None) -> str:
+        for run in self.store.runs_for(task_id):
+            if run["agent"] != agent:
+                continue
+            if role is not None and run.get("role") != role:
+                continue
+            if run.get("summary"):
+                return str(run["summary"])
+        return ""
+
+    def _run_id(self, task_id: str, agent: str, role: str = "single") -> str:
+        return f"run_{task_id}_{role}_{agent}"
 
     def _cancelled(self, task_id: str) -> bool:
         with self._lock:
-            if task_id in self._cancel_requested:
-                return True
-            events = self._events.get(task_id, [])
-        return any(event.is_set() for event in events)
+            event = self._cancel.get(task_id)
+        return bool(event and event.is_set())
 
-    def _inc(self, agent: str) -> None:
-        with self._lock:
-            self._active[agent] = self._active.get(agent, 0) + 1
-
-    def _dec(self, agent: str) -> None:
-        with self._lock:
-            self._active[agent] = max(0, self._active.get(agent, 1) - 1)
-
-    def _queue_depth(self, profile) -> float:
-        with self._lock:
-            if profile.channel == "gui":
-                return float(
-                    sum(self._active.get(item.name, 0) for item in self.config.profiles if item.channel == "gui")
-                )
-            return float(self._active.get(profile.name, 0))
-
-    def _latest_summary(self, task_id: str, role: str) -> str:
-        for run in reversed(self.store.runs_for(task_id)):
-            if run["role"] == role:
-                return run.get("summary") or ""
-        return ""
-
-    def _latest_diff(self, task_id: str, role: str) -> str:
-        for run in reversed(self.store.runs_for(task_id)):
-            if run["role"] == role:
-                return run.get("diff_preview") or ""
-        return ""
-
-    @staticmethod
-    def _write_log(ctx: RunContext, text: str) -> Path:
-        path = ctx.log_dir / "agent.log"
-        path.write_text(text or "", encoding="utf-8")
-        return path
+    def emit(self, task_id: str, kind: str, message: str, run_id: str | None = None) -> None:
+        event = self.store.add_event(task_id, kind, redact(message), run_id=run_id)
+        self.hub.publish(task_id, event)
 
 
-def _run_is_adoptable(role: str, status: str, files: int) -> bool:
-    """Keep a worktree only when there is a diff the user might adopt."""
+def classify_type(prompt: str) -> str:
+    from orch.router import classify_rules
 
-    if role not in _ADOPTABLE_ROLES or status == "cancelled" or files <= 0:
-        return False
-    return status in {"ok", "failed", "timeout"}
+    return classify_rules(prompt).type
 
 
-def _has_diff(run: dict) -> bool:
-    stats = run.get("diff_stats") or {}
-    return any(int(stats.get(key) or 0) > 0 for key in ("files", "insertions", "deletions"))
+def _error_for(store: Store, task_id: str) -> str | None:
+    for run in reversed(store.runs_for(task_id)):
+        if run.get("error"):
+            return str(run["error"])
+    return None
 
 
-def _task_outcome(runs: list[dict]) -> tuple[str, str | None]:
-    """A green process with failed tests and an empty diff is not a finished task."""
-
-    any_diff = any(_has_diff(run) for run in runs)
-    tested = [run.get("tests") or {} for run in runs if (run.get("tests") or {}).get("ran")]
-    if tested and not any(item.get("passed") for item in tested) and not any_diff:
-        return "failed", "测试没有通过，也没有产生代码改动"
-    if any(run.get("status") == "ok" for run in runs):
-        return "finished", None
-    return "failed", "没有智能体成功完成"
-
-
-def _keep_for_adoption(task: dict | None, run: dict) -> bool:
-    if task is None:
-        return False
-    if task["status"] in {"queued", "running"}:
-        return True
-    if task.get("adopted_run_id") or task["status"] == "cancelled":
-        return False
-    return bool(run.get("adoptable"))
-
-
-def _unique(items: list[str]) -> list[str]:
-    seen: list[str] = []
-    for item in items:
-        if item and item not in seen:
-            seen.append(item)
-    return seen
-
-
-def _progress_label(status: str) -> str:
-    return {
-        "ok": "完成",
-        "failed": "失败",
-        "timeout": "超时",
-        "quota": "额度不足",
-        "auth": "需要登录",
-        "unavailable": "不可用",
-        "cancelled": "已取消",
-    }.get(status, status)
-
-
-def _complete_cheap(workers: list, prompt: str) -> str | None:
-    """One short call on the cheapest healthy CLI worker. Failure just keeps the rule tags."""
-
-    cli = [worker for worker in workers if getattr(worker, "channel", "") == "cli"]
-    healthy = []
-    for worker in cli:
-        try:
-            state = worker.health(force=False)
-        except Exception:
-            continue
-        if state.ok:
-            healthy.append(worker)
-    if not healthy:
-        return None
-    worker = min(healthy, key=lambda item: getattr(getattr(item, "profile", None), "cost", 1))
-    try:
-        with tempfile.TemporaryDirectory(prefix="orch-classify-") as directory:
-            root = Path(directory)
-            run_logged(["git", "init", "-q", "-b", "main"], cwd=root, timeout=10)
-            task = Task(prompt=prompt, repo=str(root), timeout_s=45, strategy="single", mode="cli")
-            ctx = RunContext(task=task, workdir=root, run_id="classify", prompt=prompt, log_dir=root / "log")
-            output = worker.run(ctx)
-    except Exception:
-        return None
-    if output.status != "ok":
-        return None
-    return output.summary or None
+def _status_label(client, health: Health, bridge: dict, cooled: float) -> str:
+    if not client.enabled:
+        return "已停用"
+    if cooled and cooled > time.time():
+        return "冷却"
+    if not bridge or not bridge.get("reachable", False):
+        return "未连接"
+    reason = health.reason
+    if reason == "未安装":
+        return "未安装"
+    if reason == "未授权":
+        return "未授权"
+    if reason == "还没允许发送":
+        return "未允许"
+    if reason == "运行中":
+        return "运行中"
+    if health.ok:
+        return "就绪"
+    return "未连接"

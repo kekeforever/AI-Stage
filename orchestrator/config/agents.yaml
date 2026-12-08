@@ -1,6 +1,5 @@
-# 多智能体调度配置。改这份文件，或复制到
-# ~/Library/Application Support/AIStage/orchestrator.yaml 再改。
-# 不要把密钥写进这个文件。DeepSeek 只读环境变量 DEEPSEEK_API_KEY。
+# 调度服务自己的设置。客户端选择器在 clients.json，不要把密钥写进任何配置文件。
+# DeepSeek 路由密钥来自环境变量 AI_STAGE_DEEPSEEK_API_KEY，或 AI Stage 从钥匙串推过来的本机接口。
 
 server:
   host: 127.0.0.1
@@ -12,161 +11,11 @@ gui:
 
 defaults:
   timeout_s: 600
-  test_timeout_s: 300
   quota_cooldown_s: 900
-  # true：用汤普森采样选人；false：用后验均值，结果可复现
   explore: true
-  # rules：关键词规则。llm：再用最便宜的已登录 CLI 做一次分类，失败则退回规则
-  classifier: rules
 
 scoring:
   cost_weight: 0.15
   latency_weight: 0.15
   queue_weight: 0.25
-  gui_penalty: 0.05
   cost_sensitive_multiplier: 2.5
-
-# 这些程序都不在 PATH 里。按顺序找第一个存在的文件。支持 ~ 和 glob。
-binaries:
-  codex:
-    - /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex
-  agy:
-    - /Applications/Gemini.app/Contents/Helpers/agy
-  claude:
-    - ~/Library/Application Support/Claude/claude-code/*/*/claude.app/Contents/MacOS/claude
-  dsh:
-    - /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
-
-agents:
-  codex:
-    display_name: Codex
-    kind: cli
-    channel: cli
-    # 必须显式指定。config.toml 里的 gpt-6-astra 在 ChatGPT 账号下会失败。
-    model: gpt-6-luna
-    sandbox: workspace-write
-    approval_policy: never
-    ephemeral: true
-    cost: 0.45
-    speed: 0.70
-    supports_vision: false
-    skills:
-      bugfix: 0.84
-      feature: 0.86
-      refactor: 0.88
-      test: 0.74
-      docs: 0.55
-      review: 0.78
-      vision: 0.20
-      other: 0.78
-      default: 0.78
-
-  claude:
-    display_name: Claude Code
-    kind: cli
-    channel: cli
-    permission_mode: acceptEdits
-    cost: 0.70
-    speed: 0.55
-    supports_vision: true
-    skills:
-      bugfix: 0.86
-      feature: 0.88
-      refactor: 0.93
-      test: 0.70
-      docs: 0.72
-      review: 0.93
-      vision: 0.80
-      other: 0.84
-      default: 0.84
-
-  antigravity:
-    display_name: Antigravity
-    kind: cli
-    channel: cli
-    mode: auto
-    cost: 0.50
-    speed: 0.60
-    supports_vision: true
-    skills:
-      bugfix: 0.74
-      feature: 0.80
-      refactor: 0.75
-      test: 0.66
-      docs: 0.70
-      review: 0.70
-      vision: 0.92
-      other: 0.74
-      default: 0.74
-
-  deepseek:
-    display_name: DeepSeek
-    kind: cli
-    channel: cli
-    profile: headless
-    approval_policy: never
-    cost: 0.15
-    speed: 0.85
-    supports_vision: false
-    skills:
-      bugfix: 0.76
-      feature: 0.74
-      refactor: 0.62
-      test: 0.86
-      docs: 0.88
-      review: 0.68
-      vision: 0.15
-      other: 0.72
-      default: 0.72
-
-  antigravity-gui:
-    display_name: Antigravity 图形界面
-    kind: gui
-    channel: gui
-    cost: 0.50
-    speed: 0.45
-    supports_vision: true
-    skills:
-      bugfix: 0.70
-      feature: 0.76
-      refactor: 0.70
-      test: 0.60
-      docs: 0.68
-      review: 0.64
-      vision: 0.90
-      other: 0.68
-      default: 0.68
-
-  minimax-gui:
-    display_name: MiniMax Code
-    kind: gui
-    channel: gui
-    # 这一版只预留定位输入框的能力，不发送任务。
-    implemented: false
-    cost: 0.22
-    speed: 0.55
-    supports_vision: true
-    skills:
-      bugfix: 0.68
-      feature: 0.74
-      refactor: 0.60
-      test: 0.70
-      docs: 0.90
-      review: 0.62
-      vision: 0.88
-      other: 0.74
-      default: 0.74
-
-# 演示用假智能体。只有写了可执行的 script 才会注册。
-# 标准输入和 ORCH_PROMPT 是任务，退出码 0 算成功。用来在只有 Codex 时试赛马和流水线。
-# mocks:
-#   - name: mock-a
-#     display_name: 演示甲
-#     script: /path/to/mock-a.sh
-#     cost: 0.05
-#     speed: 0.9
-#     skills:
-#       default: 0.8
-#       feature: 0.85
-#       review: 0.4
-#       test: 0.7

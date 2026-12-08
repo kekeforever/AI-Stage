@@ -128,13 +128,13 @@ The optional orchestrator is separate. It listens on `127.0.0.1` only. GUI sendi
 - `packaging/`: `Info.plist` and the high-resolution `AppIcon.icns`
 - `assets/`: the icon preview `app-icon.png`
 - `Tests/AIStageCoreTests`: unit tests for geometry, state transitions, badge de-duplication, notification triggers, session parsing and config migration
-- `orchestrator/`: a separate Python service (CLI, local HTTP/SSE, git worktrees, routing). The screen-control half stays in AI Stage.
+- `orchestrator/`: a separate Python service. It picks a desktop client with DeepSeek or with rules, and AI Stage drives that app through Accessibility.
 
 ---
 
 ## Multi-agent dispatch
 
-The Tasks item in the menu and overview can send one coding task to Codex, Antigravity, Claude Code, DeepSeek or MiniMax. Each agent works in its own git worktree. The panel compares the diffs and tests, and you choose what to adopt.
+The Tasks item sends one prompt into Antigravity, Codex, DeepSeek or MiniMax by opening a new chat, pasting, and reading the reply back. A git repository is not required. Claude is left out unless you enable it.
 
 The app starts `orch serve` itself when the Tasks panel opens and nothing is already listening on `127.0.0.1:8765`. Create the virtualenv once:
 

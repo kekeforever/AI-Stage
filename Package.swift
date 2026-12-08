@@ -17,7 +17,10 @@ let package = Package(
         .executable(name: "AIStageApp", targets: ["AIStageApp"])
     ],
     targets: [
-        .target(name: "AIStageCore"),
+        .target(
+            name: "AIStageCore",
+            resources: [.process("clients.json")]
+        ),
         .executableTarget(
             name: "AIStageApp",
             dependencies: ["AIStageCore"]

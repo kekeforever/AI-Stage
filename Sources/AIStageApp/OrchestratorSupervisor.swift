@@ -116,6 +116,9 @@ final class OrchestratorSupervisor: ObservableObject {
             process.arguments = ["serve"]
             var environment = ProcessInfo.processInfo.environment
             environment["AI_STAGE_ORCH_TOKEN"] = token
+            if let key = KeychainStore.loadDeepSeekKey(), !key.isEmpty {
+                environment["AI_STAGE_DEEPSEEK_API_KEY"] = key
+            }
             process.environment = environment
             process.standardOutput = handle
             process.standardError = handle

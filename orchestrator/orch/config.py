@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ import yaml
 from orch.models import AgentProfile, Weights
 
 BUNDLED_CONFIG = Path(__file__).resolve().parents[1] / "config" / "agents.yaml"
+BUNDLED_CLIENTS = Path(__file__).resolve().parents[1] / "config" / "clients.json"
 
 
 def support_dir() -> Path:
@@ -36,27 +38,70 @@ def discover_config_path() -> Path | None:
     return None
 
 
+def clients_path() -> Path:
+    env = os.environ.get("AI_STAGE_CLIENTS_FILE")
+    if env:
+        return Path(env).expanduser()
+    user = support_dir() / "clients.json"
+    if user.is_file():
+        return user
+    return BUNDLED_CLIENTS
+
+
+@dataclass
+class ClientProfile:
+    id: str
+    display_name: str
+    bundle_id: str
+    app_path: str
+    enabled: bool
+    allow_send: bool
+    supports_workspace: bool
+    disabled_reason: str
+    cost: float
+    speed: float
+    supports_vision: bool
+    skills: dict[str, float]
+    raw: dict[str, Any] = field(repr=False)
+
+    def as_agent(self) -> AgentProfile:
+        return AgentProfile(
+            name=self.id,
+            display_name=self.display_name,
+            kind="gui",
+            channel="gui",
+            cost=self.cost,
+            speed=self.speed,
+            supports_vision=self.supports_vision,
+            skills=dict(self.skills),
+            implemented=self.enabled,
+        )
+
+
 @dataclass
 class AppConfig:
     support_dir: Path
     profiles: list[AgentProfile]
+    clients: list[ClientProfile]
     weights: Weights
-    binaries: dict[str, list[str]]
     server_host: str = "127.0.0.1"
     server_port: int = 8765
     gui_host: str = "127.0.0.1"
     gui_port: int = 8766
     timeout_s: float = 600
-    test_timeout_s: float = 300
     quota_cooldown_s: float = 900
     explore: bool = True
-    classifier_mode: str = "rules"
-    deepseek_key_env: str = "DEEPSEEK_API_KEY"
     source: Path | None = None
 
     def profile(self, name: str) -> AgentProfile | None:
         for item in self.profiles:
             if item.name == name:
+                return item
+        return None
+
+    def client(self, name: str) -> ClientProfile | None:
+        for item in self.clients:
+            if item.id == name:
                 return item
         return None
 
@@ -68,86 +113,75 @@ def _float(value: Any, default: float) -> float:
         return default
 
 
-def _profile(name: str, raw: dict[str, Any]) -> AgentProfile:
-    skills = {str(key): _float(val, 0.5) for key, val in (raw.get("skills") or {}).items()}
-    return AgentProfile(
-        name=name,
-        display_name=str(raw.get("display_name") or name),
-        kind=str(raw.get("kind") or "cli"),
-        channel=str(raw.get("channel") or raw.get("kind") or "cli"),
-        cost=_float(raw.get("cost"), 0.5),
-        speed=min(1.0, max(0.0, _float(raw.get("speed"), 0.5))),
-        supports_vision=bool(raw.get("supports_vision")),
-        skills=skills,
-        implemented=bool(raw.get("implemented", True)),
-        model=(str(raw["model"]) if raw.get("model") else None),
-        sandbox=(str(raw["sandbox"]) if raw.get("sandbox") else None),
-        approval_policy=(str(raw["approval_policy"]) if raw.get("approval_policy") else None),
-        ephemeral=bool(raw.get("ephemeral")),
-        permission_mode=(str(raw["permission_mode"]) if raw.get("permission_mode") else None),
-        mode=(str(raw["mode"]) if raw.get("mode") else None),
-        cli_profile=(str(raw["profile"]) if raw.get("profile") else None),
-        script=(str(raw["script"]).strip() if raw.get("script") else None) or None,
-    )
+def load_clients(path: Path | None = None) -> list[ClientProfile]:
+    file = path or clients_path()
+    data = json.loads(file.read_text(encoding="utf-8"))
+    clients: list[ClientProfile] = []
+    for raw in data.get("clients") or []:
+        if not isinstance(raw, dict) or not str(raw.get("id") or "").strip():
+            continue
+        skills = {str(key): _float(val, 0.5) for key, val in (raw.get("skills") or {}).items()}
+        clients.append(
+            ClientProfile(
+                id=str(raw["id"]).strip(),
+                display_name=str(raw.get("display_name") or raw["id"]),
+                bundle_id=str(raw.get("bundle_id") or ""),
+                app_path=str(raw.get("app_path") or ""),
+                enabled=bool(raw.get("enabled", True)),
+                allow_send=bool(raw.get("allow_send", False)),
+                supports_workspace=bool(raw.get("supports_workspace", False)),
+                disabled_reason=str(raw.get("disabled_reason") or ""),
+                cost=_float(raw.get("cost"), 0.5),
+                speed=min(1.0, max(0.0, _float(raw.get("speed"), 0.5))),
+                supports_vision=bool(raw.get("supports_vision")),
+                skills=skills or {"default": 0.5},
+                raw=raw,
+            )
+        )
+    return clients
 
 
-def config_from_mapping(data: dict[str, Any], source: Path | None = None, home: Path | None = None) -> AppConfig:
+def config_from_mapping(
+    data: dict[str, Any],
+    source: Path | None = None,
+    clients: list[ClientProfile] | None = None,
+) -> AppConfig:
     server = data.get("server") or {}
     gui = data.get("gui") or {}
     defaults = data.get("defaults") or {}
     scoring = data.get("scoring") or {}
-    binaries = {
-        str(key): [str(item) for item in value]
-        for key, value in (data.get("binaries") or {}).items()
-        if isinstance(value, list)
-    }
-    profiles = [
-        _profile(str(name), raw if isinstance(raw, dict) else {})
-        for name, raw in (data.get("agents") or {}).items()
-    ]
-    for raw in data.get("mocks") or []:
-        if not isinstance(raw, dict) or not str(raw.get("name") or "").strip():
-            continue
-        script = str(raw.get("script") or "").strip()
-        if not script:
-            continue
-        profile = _profile(str(raw["name"]).strip(), raw)
-        profile.script = script
-        profile.kind = "cli"
-        profile.channel = "cli"
-        profiles.append(profile)
+    loaded = list(clients) if clients is not None else load_clients()
     weights = Weights(
         cost=_float(scoring.get("cost_weight"), 0.15),
         latency=_float(scoring.get("latency_weight"), 0.15),
         queue=_float(scoring.get("queue_weight"), 0.25),
-        gui_penalty=_float(scoring.get("gui_penalty"), 0.05),
+        gui_penalty=0.0,
         cost_sensitive_multiplier=_float(scoring.get("cost_sensitive_multiplier"), 2.5),
     )
     return AppConfig(
-        support_dir=home or support_dir(),
-        profiles=profiles,
+        support_dir=support_dir(),
+        profiles=[item.as_agent() for item in loaded],
+        clients=loaded,
         weights=weights,
-        binaries=binaries,
         server_host=str(server.get("host") or "127.0.0.1"),
         server_port=int(server.get("port") or 8765),
         gui_host=str(gui.get("bridge_host") or "127.0.0.1"),
         gui_port=int(gui.get("bridge_port") or 8766),
         timeout_s=_float(defaults.get("timeout_s"), 600),
-        test_timeout_s=_float(defaults.get("test_timeout_s"), 300),
         quota_cooldown_s=_float(defaults.get("quota_cooldown_s"), 900),
         explore=bool(defaults.get("explore", True)),
-        classifier_mode=str(defaults.get("classifier") or "rules"),
-        deepseek_key_env=str(defaults.get("deepseek_key_env") or "DEEPSEEK_API_KEY"),
         source=source,
     )
 
 
 def load_config(path: Path | None = None, support: Path | None = None) -> AppConfig:
-    file = path or discover_config_path()
+    chosen = path or discover_config_path()
     data: dict[str, Any] = {}
-    if file is not None and file.is_file():
-        loaded = yaml.safe_load(file.read_text(encoding="utf-8")) or {}
-        if not isinstance(loaded, dict):
-            raise ValueError(f"配置文件必须是映射：{file}")
-        data = loaded
-    return config_from_mapping(data, source=file, home=support)
+    if chosen is not None and chosen.is_file():
+        loaded = yaml.safe_load(chosen.read_text(encoding="utf-8")) or {}
+        if isinstance(loaded, dict):
+            data = loaded
+    config = config_from_mapping(data, source=chosen)
+    if support is not None:
+        config.support_dir = support
+    return config

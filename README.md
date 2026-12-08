@@ -118,13 +118,13 @@ swift test
 - `packaging/`：`Info.plist` 与高清 `AppIcon.icns`
 - `assets/`：高清图标预览 `app-icon.png`
 - `Tests/AIStageCoreTests`：覆盖几何布局、状态流转、角标去重、通知触发、会话解析与配置迁移的单元测试套件
-- `orchestrator/`：独立的 Python 调度核心（命令行、本地 HTTP/SSE、git worktree、路由与汤普森采样）。图形界面的点击和粘贴留在 AI Stage 里。
+- `orchestrator/`：独立的 Python 调度核心。它用 DeepSeek 或规则选桌面客户端，AI Stage 再用辅助功能打开新对话、粘贴并读回回复。
 
 ---
 
 ## 多智能体调度
 
-总览和菜单里的「任务调度」可以把一个编程任务派给 Codex、Antigravity、Claude Code、DeepSeek 或 MiniMax。每个人在自己的 git worktree 里改代码，面板并排比较 diff 和测试，再由你采纳。
+总览和菜单里的「任务调度」把任务派到 Antigravity、Codex、DeepSeek 或 MiniMax 的桌面应用里。AI Stage 会新开一轮对话、粘贴、发送，再把回复摆回面板。不需要 git 仓库。Claude 默认不参与。
 
 调度核心不打进应用包里。打开「任务调度」时，如果本机 `127.0.0.1:8765` 没有服务，AI Stage 会自己启动 `orchestrator/.venv` 里的 `orch serve`。第一次先建好这个环境：
 

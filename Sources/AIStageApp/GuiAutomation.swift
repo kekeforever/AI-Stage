@@ -107,6 +107,21 @@ enum AxTree {
         AXUIElementPerformAction(element, "AXPress" as CFString)
     }
 
+    static func setValue(_ element: AXUIElement, _ text: String) -> Bool {
+        AXUIElementSetAttributeValue(element, "AXValue" as CFString, text as CFTypeRef) == .success
+    }
+
+    static func windows(in application: AXUIElement) -> [AXUIElement] {
+        copy(application, "AXWindows") as? [AXUIElement] ?? []
+    }
+
+    static func windowTitle(in application: AXUIElement) -> String {
+        for window in windows(in: application) {
+            if let title = string(window, "AXTitle"), !title.isEmpty { return title }
+        }
+        return ""
+    }
+
     static func string(_ element: AXUIElement, _ attribute: String) -> String? {
         guard let raw = copy(element, attribute) else { return nil }
         return raw as? String

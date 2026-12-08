@@ -20,6 +20,6 @@ jobs:
           python-version: "3.12"
       - name: Install the orchestrator
         run: python -m pip install -e "./orchestrator[dev]"
-      - name: Test routing, bandit, and worktrees
+      - name: Test routing, profiles, and the GUI bridge
         working-directory: orchestrator
         run: python -m pytest
