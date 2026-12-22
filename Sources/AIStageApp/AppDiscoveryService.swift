@@ -4,7 +4,7 @@ import AIStageCore
 
 /// Scans standard macOS application folders to discover installed AI tools and coding assistants.
 enum AppDiscoveryService {
-    static func scanInstalledAIApps(excluding existingApps: [ManagedApp]) -> [ManagedApp] {
+    static func scanInstalledApps(excluding existingApps: [ManagedApp]) -> [ManagedApp] {
         let existingBundles = Set(existingApps.map(\.bundleIdentifier))
         let existingPaths = Set(existingApps.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path })
         let roots: [URL] = [
@@ -33,7 +33,8 @@ enum AppDiscoveryService {
                 else { continue }
 
                 let fileName = url.lastPathComponent
-                guard BuiltinCatalog.isKnownAIApp(bundleIdentifier: bundleID, fileName: fileName) else {
+                let tool = BuiltinCatalog.workspaceTool(for: bundleID)
+                guard tool != nil || BuiltinCatalog.isKnownAIApp(bundleIdentifier: bundleID, fileName: fileName) else {
                     continue
                 }
 
@@ -45,7 +46,7 @@ enum AppDiscoveryService {
                 discovered.append(
                     ManagedApp(
                         id: UUID(),
-                        displayName: displayName,
+                        displayName: tool?.displayName ?? displayName,
                         bundleIdentifier: bundleID,
                         path: url.path,
                         order: existingApps.count + discovered.count

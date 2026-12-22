@@ -103,7 +103,7 @@ struct OverviewView: View {
             StageButton(title: "自动适配对齐", systemImage: "aspectratio", prominent: true) {
                 stage.applyWorkspacePreset(.balanced)
             }
-            StageButton(title: "扫描本机 AI", systemImage: "sparkle.magnifyingglass") {
+            StageButton(title: "扫描本机应用", systemImage: "sparkle.magnifyingglass") {
                 stage.discoverInstalledApps()
             }
             StageButton(title: "全部启动", systemImage: "play.fill") {
@@ -301,13 +301,13 @@ struct OverviewView: View {
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.system(size: 34))
                 .foregroundStyle(.secondary)
-            Text("尚未添加本地 AI 应用")
+            Text("尚未添加本地应用")
                 .font(.system(size: 16, weight: .semibold))
-            Text("可一键扫描这台 Mac 上已安装的 AI 客户端，或手动从“应用程序”中选择。")
+            Text("可一键扫描这台 Mac 上已安装的 AI 客户端和 Notion，或手动从“应用程序”中选择。")
                 .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
-                StageButton(title: "扫描已安装 AI 应用", systemImage: "sparkle.magnifyingglass", prominent: true) {
+                StageButton(title: "扫描支持的应用", systemImage: "sparkle.magnifyingglass", prominent: true) {
                     stage.discoverInstalledApps()
                 }
                 StageButton(title: "手动选择 .app", systemImage: "plus") {

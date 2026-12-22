@@ -1,6 +1,16 @@
 import Foundation
 
 public enum AppListEditor {
+    /// Bundle identity wins over a stale path, including after an app is moved.
+    public static func frontmostID(bundleIdentifier: String?, bundleURL: URL?, in apps: [ManagedApp]) -> UUID? {
+        if let bundleIdentifier, !bundleIdentifier.isEmpty,
+           let match = apps.first(where: { $0.bundleIdentifier == bundleIdentifier }) {
+            return match.id
+        }
+        guard let path = bundleURL?.standardizedFileURL.path else { return nil }
+        return apps.first { URL(fileURLWithPath: $0.path).standardizedFileURL.path == path }?.id
+    }
+
     /// Sort by the stored order, then rewrite `order` so it matches array position.
     public static func normalized(_ apps: [ManagedApp]) -> [ManagedApp] {
         reindexed(apps.sorted { lhs, rhs in
@@ -31,6 +41,13 @@ public enum AppListEditor {
 
     public static func removing(id: UUID, from apps: [ManagedApp]) -> [ManagedApp] {
         reindexed(normalized(apps).filter { $0.id != id })
+    }
+
+    /// Snap at the midpoint between slots and clamp dragging past either end.
+    public static func dragOffset(from index: Int, count: Int, translation: Double, pitch: Double) -> Int {
+        guard index >= 0, index < count, pitch > 0, translation.isFinite else { return 0 }
+        let slots = (translation / pitch).rounded()
+        return Int(min(Double(count - 1 - index), max(Double(-index), slots)))
     }
 
     public static func moving(id: UUID, by offset: Int, in apps: [ManagedApp]) -> [ManagedApp] {

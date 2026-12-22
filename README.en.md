@@ -19,6 +19,8 @@
 ## Features
 
 - **Always-on frosted-glass strip**: switch between a **vertical sidebar** on the left (200 pt expanded / 64 pt compact) and a **horizontal tab bar** on top. The strip can stay on top so browsers and IDEs don't cover it.
+- **Multi-display island**. Use the blue-light up arrow on either strip or select the island in Settings. Right-click the island to return to either strip. Click the blue light beside the notch to expand leftward. On displays without a notch, the black capsule expands from the center and colored dots show app status. Click again to collapse. A white glow follows the active app and disappears when an unmanaged app takes focus. Each display opens independently. Drag icons to reorder them and their number shortcuts across displays. The waveform shows the running count. A red exclamation mark shows how many tasks need review.
+- **Workspace apps**. On first launch after this update, AI Stage adds installed copies of WorkBuddy, DeepexiWorks, Notion and Claude Cage. Removed apps stay removed on restart. The Notion indicator shows app presence only. Cage activity is estimated from session file writes or aggregate usage increases in the last 65 seconds. Long silent tasks can appear idle.
 - **Split Stage (side-by-side)**: right-click any app to compare two side by side, swap the left and right windows, or leave split mode with one click.
 - **Prompt Launcher**: type a prompt once at the top of the overview, then click any AI icon. The prompt is copied and that app's window comes to the front, so you can paste it with `⌘V` and compare answers across models.
 - **One-click scan for local AI apps**: finds 20+ popular AI clients and coding assistants in `/Applications` and `~/Applications`.

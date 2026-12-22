@@ -97,6 +97,7 @@ struct StripRootView: View {
             HStack(spacing: 6) {
                 dragGrip
                 BrandEmblem(size: 24)
+                islandButton
                 taskCounter(compact: true)
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -169,6 +170,24 @@ struct StripRootView: View {
         .allowsHitTesting(false)
     }
 
+    private var islandButton: some View {
+        Button { stage.setLayout(.island) } label: {
+            HStack(spacing: 4) {
+                Capsule().fill(.cyan).frame(width: 2.5, height: 11)
+                Image(systemName: "arrow.up.to.line")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 34, height: 21)
+            .background(.black, in: Capsule())
+            .frame(width: 38, height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("回到屏幕顶部灵动岛")
+        .help("回到屏幕顶部灵动岛")
+    }
+
     @ViewBuilder
     private func brandHeader(expanded: Bool) -> some View {
         if expanded {
@@ -182,9 +201,11 @@ struct StripRootView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
+                islandButton
             }
         } else {
             BrandEmblem(size: 30)
+            islandButton
         }
     }
 
@@ -454,7 +475,7 @@ private struct AlignMenu: View {
             Button("重新对齐当前窗口") {
                 stage.alignAllRunningWindows()
             }
-            Button("在最近两个 AI 间闪切 (⌥`)") {
+            Button("在最近两个应用间闪切 (⌥`)") {
                 stage.swapWithPreviousApp()
             }
             if stage.isSplitActive {
@@ -480,33 +501,96 @@ private struct AlignMenu: View {
     }
 }
 
-private struct AppStripButton: View {
+private struct IslandSelectionGlow: ViewModifier {
+    let breathing: Bool
+    let color: Color
+    let radius: CGFloat
+
+    func body(content: Content) -> some View {
+        if breathing {
+            content.phaseAnimator([false, true]) { icon, peak in
+                icon.shadow(color: .white.opacity(peak ? 0.95 : 0.32), radius: peak ? 3.4 : 1.6)
+                    .shadow(color: .white.opacity(peak ? 0.38 : 0.05), radius: 4)
+            } animation: { _ in
+                .easeInOut(duration: 1.4)
+            }
+        } else {
+            content.shadow(color: color, radius: radius)
+        }
+    }
+}
+
+private struct IslandStatusDot: View {
+    let state: AgentWorkState
+    let animate: Bool
+
+    private var color: Color {
+        switch state {
+        case .idle: return .green
+        case .finished: return .mint
+        case .running: return .orange
+        case .awaitingReview: return .red
+        default: return StageTint.color(for: state)
+        }
+    }
+
+    var body: some View {
+        let dot = Circle().fill(color)
+            .frame(width: 4.5, height: 4.5)
+            .overlay(Circle().stroke(.black, lineWidth: 0.9))
+        if animate && (state == .running || state == .awaitingReview || state == .launching) {
+            dot.phaseAnimator([false, true]) { light, peak in
+                light.shadow(color: color.opacity(peak ? 0.9 : 0.35), radius: peak ? 2 : 0.8)
+            } animation: { _ in
+                .easeInOut(duration: state == .awaitingReview ? 0.85 : 1.25)
+            }
+        } else {
+            dot.shadow(color: color.opacity(0.6), radius: 1.3)
+        }
+    }
+}
+
+struct AppStripButton: View {
     @ObservedObject var stage: StageController
     var app: ManagedApp
     var expanded: Bool
     var horizontal: Bool
+    var islandHeight: CGFloat? = nil
+    var usesStatusDot = false
+    var islandExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceIconMotion
+
+    // Notion reports app presence only. Keep it out of task counts and alerts.
+    private func barState(_ snapshot: AppRuntimeSnapshot) -> AgentWorkState? {
+        if snapshot.tracksWorkStatus { return snapshot.workState }
+        guard app.bundleIdentifier == "notion.id" else { return nil }
+        switch snapshot.lifecycle {
+        case .notRunning: return .notRunning
+        case .launching: return .launching
+        case .ready, .background, .noWindow: return .idle
+        }
+    }
 
     var body: some View {
         let snapshot = stage.snapshot(for: app)
         let isPrimary = stage.selectedAppID == app.id
         let isSecondary = stage.secondaryAppID == app.id
-        let selected = isPrimary || isSecondary
+        let selected = stage.frontmostAppID == app.id
         let hovering = stage.hoveredAppID == app.id
         let shortcut = AppListEditor.shortcutLabel(for: app.order)
         let tint = StageTint.color(for: snapshot.workState)
 
-        Button {
-            stage.selectApp(id: app.id)
-        } label: {
-            label(
-                snapshot: snapshot,
-                tint: tint,
-                shortcut: shortcut,
-                selected: selected,
-                isPrimary: isPrimary,
-                isSecondary: isSecondary,
-                hovering: hovering
-            )
+        let icon = label(snapshot: snapshot, tint: tint, shortcut: shortcut, selected: selected,
+                         isPrimary: isPrimary, isSecondary: isSecondary, hovering: hovering)
+        Group {
+            if islandHeight != nil {
+                icon
+                    .onTapGesture { stage.selectApp(id: app.id) }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { stage.selectApp(id: app.id) }
+            } else {
+                Button { stage.selectApp(id: app.id) } label: { icon }
+            }
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: horizontal, vertical: false)
@@ -548,7 +632,52 @@ private struct AppStripButton: View {
         isSecondary: Bool,
         hovering: Bool
     ) -> some View {
-        if horizontal {
+        if let height = islandHeight {
+            let state = barState(snapshot)
+            let hoveringIcon = hovering && !reduceIconMotion
+            let scale: CGFloat = usesStatusDot
+                ? (hoveringIcon ? 1.22 : (selected ? 25.0 / 21.0 : 1))
+                : (hoveringIcon ? 1.14 : (selected ? 1.09 : 1))
+            let side = usesStatusDot ? min(21, height - 5) : min(23, height - 7)
+            let glow = Color.white
+            VStack(spacing: 1) {
+                AppIconView(image: stage.icons[app.id], name: app.displayName, size: side)
+                    .modifier(IslandSelectionGlow(
+                        breathing: selected && islandExpanded && !reduceIconMotion,
+                        color: selected ? glow.opacity(usesStatusDot ? 0.65 : 0.46) : .clear,
+                        radius: usesStatusDot ? 2 : 3.5
+                    ))
+                    .scaleEffect(scale, anchor: usesStatusDot ? .center : .bottom)
+                    .animation(reduceIconMotion ? nil : .spring(duration: 0.2, bounce: 0.15), value: scale)
+                if !usesStatusDot, let state {
+                    Capsule()
+                        .fill(state == .notRunning ? Color.primary.opacity(0.22) : StageTint.color(for: state))
+                        .frame(width: 12, height: 2)
+                }
+            }
+            .frame(width: 31, height: height - 2)
+            .overlay {
+                if usesStatusDot, let state, state != .notRunning {
+                    IslandStatusDot(state: state, animate: islandExpanded && !reduceIconMotion)
+                        .offset(x: 9, y: 7)
+                        .allowsHitTesting(false)
+                }
+            }
+            .background {
+                if !usesStatusDot {
+                    RadialGradient(colors: [glow.opacity(0.56), glow.opacity(0.22), .clear],
+                                   center: UnitPoint(x: 0.5, y: 0.43), startRadius: 2, endRadius: 17)
+                        .frame(width: 34, height: 34)
+                        .opacity(selected ? 1 : (hovering ? 0.42 : 0))
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(usesStatusDot && !reduceIconMotion ? .easeInOut(duration: 0.32) : nil, value: state)
+            .animation(.easeInOut(duration: 0.18), value: selected)
+            .animation(.easeOut(duration: 0.13), value: hovering)
+            .frame(height: height)
+            .contentShape(Rectangle())
+        } else if horizontal {
             horizontalLabel(snapshot: snapshot, tint: tint, isSecondary: isSecondary)
                 .frame(height: 38)
                 .padding(.horizontal, expanded ? 10 : 0)
@@ -701,11 +830,11 @@ private struct AppStripButton: View {
                     highlightColor: glow
                 )
                 .opacity(snapshot.tracksWorkStatus && snapshot.lifecycle == .notRunning ? 0.62 : 1.0)
-                if !expanded && showsTask {
+                if !expanded, let state = barState(snapshot) {
                     Capsule()
-                        .fill(tint)
+                        .fill(StageTint.color(for: state))
                         .frame(width: 14, height: 3)
-                        .opacity(snapshot.workState == .notRunning ? 0.25 : 0.95)
+                        .opacity(state == .notRunning ? 0.25 : 0.95)
                 }
             }
             if showsTask && (snapshot.workState == .awaitingReview || snapshot.unread) {

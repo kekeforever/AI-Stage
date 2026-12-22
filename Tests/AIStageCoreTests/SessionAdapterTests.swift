@@ -325,3 +325,17 @@ struct SessionAdapterTests {
         #expect(activity == Date(timeIntervalSince1970: 1_800_000_000))
     }
 }
+
+@Test func cageActivityExpiresAndIgnoresIdleUsageRefreshes() {
+    var probe = CageActivity()
+    let start = Date(timeIntervalSince1970: 1800000000)
+    func usage(_ count: Int) -> Data {
+        Data(#"{"snapshot":{"today":"2026-12-21","days":[{"date":"2026-12-21","requests":\#(count),"output_tokens":80}]}}"#.utf8)
+    }
+    #expect(probe.observe(sessionWrite: nil, usage: usage(4), now: start).activity == .quiet)
+    #expect(probe.observe(sessionWrite: start, usage: nil, now: start.addingTimeInterval(4)).activity == .running)
+    #expect(probe.observe(sessionWrite: start, usage: usage(4), now: start.addingTimeInterval(66)).activity == .quiet)
+    #expect(probe.observe(sessionWrite: nil, usage: usage(6), now: start.addingTimeInterval(70)).activity == .running)
+    #expect(probe.observe(sessionWrite: nil, usage: Data(), now: start.addingTimeInterval(80)).activity == .running)
+    #expect(probe.observe(sessionWrite: nil, usage: usage(6), now: start.addingTimeInterval(140)).activity == .quiet)
+}

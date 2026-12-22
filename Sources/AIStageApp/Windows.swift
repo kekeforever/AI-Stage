@@ -255,7 +255,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let overview = menu.addItem(withTitle: "打开总览工作台", action: #selector(showOverview), keyEquivalent: "")
         overview.target = self
 
-        let discover = menu.addItem(withTitle: "扫描已安装的 AI 应用", action: #selector(scanApps), keyEquivalent: "")
+        let discover = menu.addItem(withTitle: "扫描支持的应用", action: #selector(scanApps), keyEquivalent: "")
         discover.target = self
 
         let alignMenu = NSMenu()

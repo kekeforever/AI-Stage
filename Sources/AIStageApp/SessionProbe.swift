@@ -9,6 +9,7 @@ struct SessionQuery {
     var bundleIdentifier: String
     var background: Bool
     var lastFocusedAt: Date?
+    var isRunning: Bool
     var wasRunning: Bool
     var appStartedAt: Date
 }
@@ -16,6 +17,8 @@ struct SessionQuery {
 /// Read-only local session files. Never writes or takes a coordinating lock.
 final class SessionProbe {
     private let lock = NSLock()
+    private var cageActivity = CageActivity()
+    private var cageUsageStamp: FileFingerprint?
     private var previousDeepSeek: [String: FileStamp] = [:]
     private var previousClaudeMCP: [String: FileStamp] = [:]
     private var previousGrok: [String: FileStamp] = [:]
@@ -60,6 +63,23 @@ final class SessionProbe {
         switch query.bundleIdentifier {
         case "com.openai.codex", "com.openai.chat":
             return codex(home: home, now: now, lastFocusedAt: query.lastFocusedAt, appStartedAt: query.appStartedAt)
+        case "io.github.lee-xeo.claude-cage":
+            guard query.isRunning else {
+                cageActivity = CageActivity()
+                cageUsageStamp = nil
+                return .quiet
+            }
+            let root = home.appendingPathComponent(".claude-cage")
+            // Never open a session file. Only its filesystem timestamp is needed.
+            let latest = newestFiles(under: root.appendingPathComponent("mobile-cli-sessions"),
+                                     prefix: nil, suffix: ".json", limit: 1, now: now).first
+            let url = root.appendingPathComponent("token-usage.json")
+            var usage: Data?
+            if let stamp = fingerprint(url), stamp != cageUsageStamp, stamp.size < 2_000_000 {
+                usage = try? Data(contentsOf: url)
+                if usage != nil { cageUsageStamp = stamp }
+            }
+            return cageActivity.observe(sessionWrite: latest?.stamp.modifiedAt, usage: usage, now: now)
         case "com.anthropic.claudefordesktop":
             return claude(home: home, now: now, query: query)
         case "com.minimax.agent.cn":

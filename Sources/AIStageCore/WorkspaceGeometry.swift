@@ -52,6 +52,10 @@ public enum WorkspaceGeometry {
 
     public static func frames(workspace: Rect, layout: DockLayout, sidebarExpanded: Bool) -> LayoutFrames {
         switch layout {
+        case .island:
+            // The island overlays the display independently of the managed windows.
+            return LayoutFrames(strip: Rect(x: workspace.x, y: workspace.y, width: 0, height: 0),
+                                workspace: workspace, union: workspace)
         case .leftSidebar:
             let width = sidebarWidth(expanded: sidebarExpanded)
             let strip = Rect(
@@ -111,6 +115,8 @@ public enum WorkspaceGeometry {
         workspaceSize: Rect
     ) -> Rect {
         switch layout {
+        case .island:
+            return workspaceSize
         case .leftSidebar:
             return Rect(x: strip.maxX + seamGap, y: strip.y, width: workspaceSize.width, height: strip.height)
         case .topTabStrip:
@@ -172,7 +178,7 @@ public enum WorkspaceGeometry {
         switch layout {
         case .leftSidebar:
             return Rect(x: unionX + stripW, y: unionY, width: width, height: height)
-        case .topTabStrip:
+        case .topTabStrip, .island:
             return Rect(x: unionX, y: unionY + stripH, width: width, height: height)
         }
     }

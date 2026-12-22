@@ -45,6 +45,7 @@ public struct CPUTickSample: Equatable, Sendable {
 public enum DockLayout: String, Codable, Equatable, Sendable {
     case leftSidebar
     case topTabStrip
+    case island
 }
 
 public struct ManagedApp: Codable, Equatable, Identifiable, Sendable {
@@ -97,6 +98,21 @@ public struct ManagedApp: Codable, Equatable, Identifiable, Sendable {
 
 public struct StageConfig: Codable, Equatable, Sendable {
     public static let currentSchema = 2
+
+    public var didAddWorkspaceTools = false
+
+    public mutating func addWorkspaceToolsOnce(from installed: [ManagedApp]) {
+        guard !didAddWorkspaceTools else { return }
+        for tool in BuiltinCatalog.workspaceTools {
+            guard var item = installed.first(where: { $0.bundleIdentifier == tool.bundleIdentifier }),
+                  !apps.contains(where: { $0.path == item.path }) else { continue }
+            item.displayName = tool.displayName
+            if case let .success(updated) = AppListEditor.adding(item, to: apps) {
+                apps = updated
+            }
+        }
+        didAddWorkspaceTools = true
+    }
 
     public var schemaVersion: Int
     public var apps: [ManagedApp]
@@ -151,6 +167,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case didAddWorkspaceTools
         case schemaVersion
         case apps
         case workspace
@@ -165,6 +182,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        didAddWorkspaceTools = try container.decodeIfPresent(Bool.self, forKey: .didAddWorkspaceTools) ?? false
         schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? StageConfig.currentSchema
         let decodedApps = try container.decodeIfPresent([ManagedApp].self, forKey: .apps) ?? []
         apps = AppListEditor.normalized(decodedApps)
@@ -180,6 +198,7 @@ public struct StageConfig: Codable, Equatable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(didAddWorkspaceTools, forKey: .didAddWorkspaceTools)
         try container.encode(schemaVersion, forKey: .schemaVersion)
         try container.encode(apps, forKey: .apps)
         try container.encode(workspace, forKey: .workspace)

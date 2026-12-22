@@ -1,7 +1,7 @@
 import Foundation
 
 public enum StatusCopy {
-    public static let heuristicNote = "状态来自本地会话与任务文件（Codex、ChatGPT、Claude、MiniMax、DeepSeek、Gemini、Grok Bot）、可选状态文件、Dock 角标和辅助功能里的审核或停止控件。点击应用造成的 CPU 波动不会当成正在跑任务，也不会读取聊天正文。只有 AI 应用会检测这些状态；手动加入的其他应用仍可切换和吸附，但不展示任务状态，也不计入状态数量。"
+    public static let heuristicNote = "状态来自本地会话与任务文件（Codex、ChatGPT、Claude、MiniMax、DeepSeek、Gemini、Grok Bot）、Cage 会话文件更新时间与汇总用量变化、可选状态文件、Dock 角标和辅助功能里的审核或停止控件。点击应用造成的 CPU 波动不会当成正在跑任务，也不会读取聊天正文。只有 AI 应用会检测这些状态；手动加入的其他应用仍可切换和吸附，但不展示任务状态，也不计入状态数量。"
 }
 
 public enum StatusPresentation {

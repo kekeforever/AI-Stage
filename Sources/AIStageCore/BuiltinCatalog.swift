@@ -65,6 +65,18 @@ public enum BuiltinCatalog {
         )
     ]
 
+    // Ordered additions to the original six slots. Notion is a window-only tool.
+    public static let workspaceTools = [
+        KnownAIAppCandidate(displayName: "WorkBuddy", bundleIdentifier: "com.tencent.workbuddy.mac", bundleNames: ["WorkBuddy.app"]),
+        KnownAIAppCandidate(displayName: "滴普Works", bundleIdentifier: "com.deepexi.deepexiworks", bundleNames: ["滴普Works.app", "DeepexiWorks.app"]),
+        KnownAIAppCandidate(displayName: "Notion", bundleIdentifier: "notion.id", bundleNames: ["Notion.app"]),
+        KnownAIAppCandidate(displayName: "Claude Cage", bundleIdentifier: "io.github.lee-xeo.claude-cage", bundleNames: ["Cage.app", "Claude Cage.app", "ClaudeCage.app"])
+    ]
+
+    public static func workspaceTool(for bundleIdentifier: String) -> KnownAIAppCandidate? {
+        workspaceTools.first { $0.bundleIdentifier == bundleIdentifier }
+    }
+
     /// Curated directory of popular macOS AI clients and coding agents for 1-click local discovery.
     public static let knownCandidates: [KnownAIAppCandidate] = [
         KnownAIAppCandidate(displayName: "ChatGPT", bundleIdentifier: "com.openai.chat", bundleNames: ["ChatGPT.app"]),
@@ -89,16 +101,16 @@ public enum BuiltinCatalog {
         KnownAIAppCandidate(displayName: "Zed", bundleIdentifier: "dev.zed.Zed", bundleNames: ["Zed.app"]),
         KnownAIAppCandidate(displayName: "Warp", bundleIdentifier: "dev.warp.Warp-Stable", bundleNames: ["Warp.app"]),
         // WorkBuddy ships two editions with different bundle ids. Both are AI clients.
-        KnownAIAppCandidate(displayName: "WorkBuddy", bundleIdentifier: "com.tencent.workbuddy.mac", bundleNames: ["WorkBuddy.app"]),
         KnownAIAppCandidate(displayName: "WorkBuddy", bundleIdentifier: "com.workbuddy.workbuddy", bundleNames: ["WorkBuddy.app"]),
         KnownAIAppCandidate(displayName: "WorkBuddy AI", bundleIdentifier: "com.workbuddy.workbuddy-ai", bundleNames: ["WorkBuddy AI.app", "WorkBuddy.app"])
-    ]
+    ] + workspaceTools.filter { $0.bundleIdentifier != "notion.id" }
 
     public static let knownBundleIdentifiers: Set<String> = Set(knownCandidates.map(\.bundleIdentifier))
     public static let knownBundleNames: Set<String> = Set(knownCandidates.flatMap(\.bundleNames).map { $0.lowercased() })
 
     /// Pure filter used when scanning `/Applications` and `~/Applications`.
     public static func isKnownAIApp(bundleIdentifier: String, fileName: String) -> Bool {
+        if bundleIdentifier == "notion.id" { return false }
         if knownBundleIdentifiers.contains(bundleIdentifier) { return true }
         if knownBundleNames.contains(fileName.lowercased()) { return true }
         return false
@@ -113,6 +125,7 @@ public enum BuiltinCatalog {
     }
 
     public static func tracksWorkStatus(_ app: ManagedApp) -> Bool {
+        if app.bundleIdentifier == "notion.id" { return false }
         let fileName = URL(fileURLWithPath: app.path).lastPathComponent
         if tracksWorkStatus(bundleIdentifier: app.bundleIdentifier, fileName: fileName) {
             return true
